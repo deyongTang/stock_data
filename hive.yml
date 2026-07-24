@@ -1,0 +1,12 @@
+name: stock_data
+bees:
+  Dev:
+    command: python app.py
+    auto_start: true
+    auto_restart: false
+  Claude:
+    command: claude
+    auto_start: false
+    auto_restart: false
+    type: agent
+    auto_rename: true

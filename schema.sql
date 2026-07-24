@@ -1,0 +1,183 @@
+-- A股数据库表结构
+-- 类比Java：这就是你用Flyway/Liquibase管理的DDL脚本
+
+-- 1. 股票基本信息表（类似一张"字典表"，数据量小，几千行）
+CREATE TABLE IF NOT EXISTS stock_basic (
+    code        TEXT PRIMARY KEY,   -- 股票代码，如 600519
+    name        TEXT NOT NULL,      -- 股票名称，如 贵州茅台
+    market      TEXT,               -- 上交所/深交所/北交所
+    industry    TEXT,               -- 所属行业
+    list_date   TEXT,               -- 上市日期 YYYY-MM-DD
+    total_share REAL,               -- 总股本（股）
+    float_share REAL,               -- 流通股本（股）
+    update_time TEXT                -- 本条记录最后更新时间
+);
+
+-- 2. 日线行情表（数据量最大，一只股票一天一条记录）
+CREATE TABLE IF NOT EXISTS daily_quote (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    code        TEXT NOT NULL,
+    trade_date  TEXT NOT NULL,      -- 交易日 YYYY-MM-DD
+    open        REAL,
+    close       REAL,
+    high        REAL,
+    low         REAL,
+    volume      REAL,               -- 成交量（手）
+    amount      REAL,               -- 成交额（元）
+    amplitude   REAL,               -- 振幅（%）
+    pct_change  REAL,               -- 涨跌幅（%）
+    change      REAL,               -- 涨跌额
+    turnover    REAL,               -- 换手率（%）
+    UNIQUE(code, trade_date),       -- 联合唯一约束，防止重复插入，类似JPA里@Table(uniqueConstraints=...)
+    FOREIGN KEY (code) REFERENCES stock_basic(code)
+);
+CREATE INDEX IF NOT EXISTS idx_daily_code_date ON daily_quote(code, trade_date);
+CREATE INDEX IF NOT EXISTS idx_daily_date ON daily_quote(trade_date);
+
+-- 3. 财务指标表（按报告期，一只股票一年几条记录）
+CREATE TABLE IF NOT EXISTS financial_indicator (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    code         TEXT NOT NULL,
+    report_date  TEXT NOT NULL,     -- 报告期，如 2024-12-31
+    revenue      REAL,              -- 营业总收入（元）
+    net_profit   REAL,              -- 净利润（元）
+    eps          REAL,              -- 每股收益
+    roe          REAL,              -- 净资产收益率（%）
+    debt_ratio   REAL,              -- 资产负债率（%）
+    gross_margin REAL,              -- 毛利率（%）
+    UNIQUE(code, report_date),
+    FOREIGN KEY (code) REFERENCES stock_basic(code)
+);
+CREATE INDEX IF NOT EXISTS idx_fin_code ON financial_indicator(code);
+
+-- 4. 数据抓取日志表（记录每次抓取的进度，方便断点续跑，类似批处理里的job_execution表）
+CREATE TABLE IF NOT EXISTS fetch_log (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_name   TEXT NOT NULL,      -- 如 daily_quote / financial_indicator
+    code        TEXT,
+    status      TEXT,               -- success / failed
+    message     TEXT,
+    created_at  TEXT DEFAULT (datetime('now', 'localtime'))
+);
+
+-- 5. 股票评级表：规则打分的结果 + 大模型生成的点评理由
+-- 一只股票每次评级跑批产生一条记录，可以按日期回看历史评级变化
+CREATE TABLE IF NOT EXISTS stock_rating (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    code            TEXT NOT NULL,
+    rate_date       TEXT NOT NULL,       -- 评级日期 YYYY-MM-DD
+    value_score     REAL,                -- 价值因子得分 0-100（全市场分位数排名）
+    momentum_score  REAL,                -- 动量因子得分 0-100
+    quality_score   REAL,                -- 质量因子得分 0-100
+    total_score     REAL,                -- 综合得分 0-100（三因子加权）
+    rating          TEXT,                -- 评级档位：A强烈推荐/B推荐/C中性/D减持/F卖出
+    llm_comment     TEXT,                -- 大模型生成的评级理由/风险提示（可为空，后续异步补）
+    created_at      TEXT DEFAULT (datetime('now', 'localtime')),
+    UNIQUE(code, rate_date)
+);
+CREATE INDEX IF NOT EXISTS idx_rating_date ON stock_rating(rate_date);
+CREATE INDEX IF NOT EXISTS idx_rating_score ON stock_rating(rate_date, total_score);
+
+-- 6. 个股新闻表：给大模型做"为什么"分析用的文本上下文（财务数字之外唯一的定性信息来源）
+CREATE TABLE IF NOT EXISTS stock_news (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    code          TEXT NOT NULL,
+    title         TEXT,
+    content       TEXT,        -- 新闻正文/摘要
+    publish_time  TEXT,        -- 发布时间
+    source        TEXT,        -- 文章来源，如"证券时报网"
+    url           TEXT UNIQUE, -- 用链接去重，同一篇新闻不会重复入库
+    fetched_at    TEXT DEFAULT (datetime('now', 'localtime')),
+    FOREIGN KEY (code) REFERENCES stock_basic(code)
+);
+CREATE INDEX IF NOT EXISTS idx_news_code ON stock_news(code, publish_time);
+
+-- 7. 概念板块表：给大模型做同类对比/题材归因用的标签（比行业分类更细，还带官方解释理由）
+CREATE TABLE IF NOT EXISTS stock_concept (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    code          TEXT NOT NULL,
+    concept_code  TEXT,        -- 板块代码，如 BK0896
+    concept_name  TEXT,        -- 板块名称，如"白酒"
+    source        TEXT,        -- 数据来源，如"东方财富"
+    reason        TEXT,        -- 官方给出的入选理由文本
+    fetched_at    TEXT DEFAULT (datetime('now', 'localtime')),
+    UNIQUE(code, concept_code),
+    FOREIGN KEY (code) REFERENCES stock_basic(code)
+);
+CREATE INDEX IF NOT EXISTS idx_concept_code ON stock_concept(code);
+
+-- 8. 资金流向表：主力/大单/中单/小单每日净流入，量价之外的第四类信号
+CREATE TABLE IF NOT EXISTS capital_flow (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    code             TEXT NOT NULL,
+    trade_date       TEXT NOT NULL,
+    main_net_inflow  REAL,     -- 主力净流入（元）
+    sm_net_inflow    REAL,     -- 小单净流入（元）
+    mid_net_inflow   REAL,     -- 中单净流入（元）
+    lg_net_inflow    REAL,     -- 大单净流入（元）
+    max_net_inflow   REAL,     -- 超大单净流入（元）
+    UNIQUE(code, trade_date),
+    FOREIGN KEY (code) REFERENCES stock_basic(code)
+);
+CREATE INDEX IF NOT EXISTS idx_capflow_code_date ON capital_flow(code, trade_date);
+
+-- 9. 资金流摘要备用表：当东财主力/大中小单明细不可用时，保存新浪的日级净流入，
+-- 与 capital_flow 分开，避免把“总净流入”错误标为“主力净流入”。
+CREATE TABLE IF NOT EXISTS capital_flow_summary (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    code                 TEXT NOT NULL,
+    trade_date           TEXT NOT NULL,
+    close                REAL,
+    net_inflow           REAL,  -- 新浪 netamount：日级总净流入（元）
+    large_order_inflow   REAL,  -- 新浪 r0_net：大单/主力口径净流入（元，源方定义）
+    turnover             REAL,  -- 新浪 turnover 原始字段（单位以源方返回为准）
+    source               TEXT NOT NULL,
+    fetched_at           TEXT DEFAULT (datetime('now', 'localtime')),
+    UNIQUE(code, trade_date, source),
+    FOREIGN KEY (code) REFERENCES stock_basic(code)
+);
+CREATE INDEX IF NOT EXISTS idx_capflow_summary_code_date ON capital_flow_summary(code, trade_date);
+
+-- 10. 市场估值快照：重点池用腾讯批量行情保存的日级估值与市值，
+-- 避免把短时行情字段丢掉，也避免把 PE/PB 塞进静态 stock_basic 表。
+CREATE TABLE IF NOT EXISTS market_snapshot (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    code              TEXT NOT NULL,
+    trade_date        TEXT NOT NULL,
+    quote_time        TEXT,
+    close             REAL,
+    pe_ttm            REAL,
+    pb                REAL,
+    total_market_cap  REAL,  -- 元
+    float_market_cap  REAL,  -- 元
+    turnover          REAL,  -- %
+    source            TEXT NOT NULL,
+    fetched_at        TEXT DEFAULT (datetime('now', 'localtime')),
+    UNIQUE(code, trade_date, source),
+    FOREIGN KEY (code) REFERENCES stock_basic(code)
+);
+CREATE INDEX IF NOT EXISTS idx_market_snapshot_code_date ON market_snapshot(code, trade_date);
+
+-- 11. 评级事后收益表：记录每条历史评级在 N 个交易日后的实际收益，
+-- 用于评估评级策略的有效性并驱动因子权重优化（反馈闭环）。
+-- return_Nd 为 NULL 说明该评级日期距今不足 N 个交易日，尚未到期。
+CREATE TABLE IF NOT EXISTS rating_performance (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    code             TEXT NOT NULL,
+    rate_date        TEXT NOT NULL,       -- 评级日期，对应 stock_rating.rate_date
+    rating           TEXT,               -- A/B/C/D/F
+    total_score      REAL,
+    value_score      REAL,
+    momentum_score   REAL,
+    quality_score    REAL,
+    close_on_rate    REAL,               -- 评级当日收盘价（基准价）
+    return_5d        REAL,               -- 5 个交易日后收益率 (%)
+    return_10d       REAL,               -- 10 个交易日后收益率 (%)
+    return_20d       REAL,               -- 20 个交易日后收益率 (%)
+    return_60d       REAL,               -- 60 个交易日后收益率 (%)
+    computed_at      TEXT DEFAULT (datetime('now', 'localtime')),
+    UNIQUE(code, rate_date),
+    FOREIGN KEY (code) REFERENCES stock_basic(code)
+);
+CREATE INDEX IF NOT EXISTS idx_rperf_date   ON rating_performance(rate_date);
+CREATE INDEX IF NOT EXISTS idx_rperf_rating ON rating_performance(rate_date, rating);

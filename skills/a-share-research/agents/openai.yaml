@@ -1,0 +1,4 @@
+interface:
+  display_name: "A股大模型投研助手"
+  short_description: "以本地资料库为证据并结合公开信息的大模型A股研究评级流程"
+  default_prompt: "Use $a-share-research to produce an LLM research rating for a China A-share from the local evidence library and current public disclosures."

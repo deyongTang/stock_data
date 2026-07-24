@@ -1,0 +1,4 @@
+akshare
+pandas
+mcp                # MCP server，供Claude Desktop/Claude Code等客户端调用
+anthropic          # 可选：调用Claude API生成评级点评（llm_rating.py用到）

@@ -1,0 +1,123 @@
+"""
+fetch_daily_tx.py - 拉取日线行情（腾讯数据源），写入 daily_quote 表
+
+背景：ak.stock_zh_a_hist（东方财富接口）被限流/被反爬拦截时，用这个脚本作为备用数据源。
+底层调用 ak.stock_zh_a_hist_tx，域名是 proxy.finance.qq.com，跟东方财富是完全不同的服务器，
+两边限流状态互不影响。
+
+局限：
+- 腾讯接口不返回成交额（元）、换手率，这里用 None 占位；涨跌幅/涨跌额/振幅是本脚本自己用相邻交易日收盘价算出来的
+- 不支持北交所（BJ）代码，会在 fetch_log 里记为 failed，不影响其他股票
+
+用法：
+    python fetch_daily_tx.py                          # 抓库里全部股票（沪深）
+    python fetch_daily_tx.py --codes 600519,300700     # 只抓指定股票
+    python fetch_daily_tx.py --start 20250101
+"""
+
+import argparse
+import time
+from datetime import datetime, timedelta
+
+import akshare as ak
+
+from db import get_conn, log_fetch
+from fetch_daily import get_all_codes
+
+
+def _tx_symbol(code: str) -> str:
+    if code.startswith(("60", "68")):
+        return f"sh{code}"
+    if code.startswith(("00", "30")):
+        return f"sz{code}"
+    return None  # 北交所等腾讯接口不支持，返回None让调用方跳过
+
+
+def fetch_daily_tx_for_code(code: str, start_date: str, end_date: str):
+    symbol = _tx_symbol(code)
+    if symbol is None:
+        return 0
+
+    df = ak.stock_zh_a_hist_tx(symbol=symbol, start_date=start_date, end_date=end_date, adjust="qfq")
+    if df is None or df.empty:
+        return 0
+
+    df = df.sort_values("date").reset_index(drop=True)
+    df["prev_close"] = df["close"].shift(1)
+    df["change"] = df["close"] - df["prev_close"]
+    df["pct_change"] = (df["change"] / df["prev_close"] * 100).round(2)
+    df["amplitude"] = ((df["high"] - df["low"]) / df["prev_close"] * 100).round(2)
+
+    rows = [
+        (
+            code,
+            str(r["date"]),
+            r["open"], r["close"], r["high"], r["low"],
+            r["amount"],  # 腾讯接口这一列实际是成交量（手），不是成交额
+            None,  # 成交额（元）腾讯接口不提供
+            r["amplitude"] if pd_notna(r["amplitude"]) else None,
+            r["pct_change"] if pd_notna(r["pct_change"]) else None,
+            r["change"] if pd_notna(r["change"]) else None,
+            None,  # 换手率腾讯接口不提供
+        )
+        for _, r in df.iterrows()
+    ]
+
+    with get_conn() as conn:
+        conn.executemany(
+            """
+            INSERT INTO daily_quote
+                (code, trade_date, open, close, high, low, volume, amount, amplitude, pct_change, change, turnover)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(code, trade_date) DO UPDATE SET
+                open=excluded.open, close=excluded.close, high=excluded.high, low=excluded.low,
+                volume=excluded.volume, amplitude=excluded.amplitude,
+                pct_change=excluded.pct_change, change=excluded.change
+            """,
+            rows,
+        )
+    return len(rows)
+
+
+def pd_notna(v):
+    import pandas as pd
+    return pd.notna(v)
+
+
+def run(codes, start_date, end_date, sleep_sec=0.3):
+    total = 0
+    skipped = 0
+    for i, code in enumerate(codes, 1):
+        try:
+            n = fetch_daily_tx_for_code(code, start_date, end_date)
+            if n == 0 and _tx_symbol(code) is None:
+                skipped += 1
+                continue
+            total += n
+            log_fetch("daily_quote_tx", code, "success", f"{n} rows")
+        except Exception as e:
+            log_fetch("daily_quote_tx", code, "failed", str(e))
+            print(f"[{code}] 抓取失败: {e}")
+        if i % 20 == 0:
+            print(f"进度 {i}/{len(codes)}，累计写入 {total} 条")
+        time.sleep(sleep_sec)
+    print(f"完成，共写入/更新 {total} 条日线行情（跳过不支持的代码 {skipped} 个，如北交所）")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--codes", type=str, default="", help="逗号分隔的股票代码，不传则抓全库")
+    parser.add_argument("--start", type=str, default=None, help="起始日期 YYYYMMDD，默认近90天")
+    parser.add_argument("--end", type=str, default=None, help="结束日期 YYYYMMDD，默认今天")
+    parser.add_argument("--sleep", type=float, default=0.3, help="每只股票抓取后的等待秒数，默认0.3")
+    args = parser.parse_args()
+
+    end_date = args.end or datetime.now().strftime("%Y%m%d")
+    start_date = args.start or (datetime.now() - timedelta(days=90)).strftime("%Y%m%d")
+
+    codes = args.codes.split(",") if args.codes else get_all_codes()
+    if not codes:
+        print("stock_basic 表为空，请先运行 fetch_basic.py")
+    else:
+        print(f"准备抓取 {len(codes)} 只股票，{start_date} ~ {end_date}（数据源：腾讯）")
+        run(codes, start_date, end_date, sleep_sec=max(0, args.sleep))
