@@ -24,6 +24,8 @@ PERFORMANCE_COLUMNS = [
     "code", "rate_date", "rating", "total_score", "value_score", "momentum_score", "quality_score",
     "close_on_rate", "return_5d", "return_10d", "return_20d", "return_60d",
 ]
+PERFORMANCE_ROWS = 23712
+PERFORMANCE_HASH = "ea2ec29705ac080ba6ec780874433c24e3c20aff39d3ecb33615bdfff2fef7ad"
 
 
 def sha256_file(path: Path) -> str:
@@ -155,3 +157,5 @@ class RatingBehaviorTests(unittest.TestCase):
         self.assertEqual(legacy_rows, packaged_rows)
         self.assertEqual(business_csv(legacy_rows), business_csv(packaged_rows))
         self.assertEqual(len(legacy_rows), legacy_count)
+        self.assertEqual(legacy_count, PERFORMANCE_ROWS)
+        self.assertEqual(hashlib.sha256(business_csv(legacy_rows)).hexdigest(), PERFORMANCE_HASH)
