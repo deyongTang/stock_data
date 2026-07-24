@@ -10,6 +10,7 @@ a_stock.db
 var/
 logs/
 reports/
+*.log
 
 # Python and tool caches
 __pycache__/
