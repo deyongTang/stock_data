@@ -1,11 +1,12 @@
 # P0-01：版本保护与数据库迁移框架
 
-> 状态：已下发，等待研发交付  
+> 状态：总工程师验收通过  
 > 优先级：P0 / 阻塞后续全部核心改动  
 > 设计与验收：总工程师  
 > 实施：研发工程师  
 > 建议模型：GPT-5.6 Terra，`medium`  
 > 预计工期：2–3个工作日
+> 验收日期：2026-07-24
 
 ## 一、任务目标
 
@@ -123,3 +124,23 @@ sqlite3 var/backups/a_stock_pre_refactor_20260724.db "PRAGMA integrity_check;"
 - 没有超出任务范围的顺手修改。
 
 任一项不满足，P0-01 不通过，REF-001 不得启动。
+
+## 八、验收结论
+
+研发提交：
+
+- `93ee7b9 chore: establish repository baseline`
+- `841cdf3 feat: add SQLite migration safeguards`
+- `b6e623b fix: stop tracking runtime logs`
+
+总工程师独立复验结果：
+
+- 迁移测试4项全部通过；
+- 生产库与备份库 `PRAGMA integrity_check` 均为 `ok`；
+- 生产数据库未执行迁移；
+- Git工作区干净；
+- 数据库、备份、日志、报告、缓存和密钥均未被Git追踪；
+- 运行日志仍保留在本地，仅从Git索引移除；
+- 研发未修改业务Python和 `schema.sql`。
+
+P0-01通过，G0工程保护门槛通过，允许下发REF-001。
