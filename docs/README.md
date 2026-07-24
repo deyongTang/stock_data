@@ -23,6 +23,7 @@
 - [仓库目录说明](architecture/repository-layout.md)
 - [ADR-0001：Python 包布局](decisions/ADR-0001-python-package-layout.md)
 - [REF-001 行为对比](architecture/ref-001-behavior-comparison.md)
+- [研究文档说明](research/README.md)
 
 ## 维护规则
 

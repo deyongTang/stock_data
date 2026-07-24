@@ -1,22 +1,56 @@
 # REF-001 迁移前后行为对比
 
-> 固定输入库：`var/backups/a_stock_pre_refactor_20260724.db`（只读）  
-> 基线记录日期：2026-07-24
+> 状态：REF-001 验收返工中
+> 固定输入库：`var/backups/a_stock_pre_refactor_20260724.db`（只读）
+> 备份 SHA-256：`a56719b3a4f5b8c4c48beddd474b3f87b2b38602df10e5758956803766686ace`
 
-评级计算使用同一固定备份库，结果按 `code` 升序后以 UTF-8 CSV（列顺序固定、换行符 `\n`、缺失值记为 `<NA>`）计算 SHA-256。
+所有回归测试先校验固定备份 SHA-256。测试只读评分备份；收益测试使用 Python SQLite backup API 将备份复制到 `TemporaryDirectory()`，从不连接或写入根目录生产库。
 
-| 项目 | 迁移前 | 迁移后 |
+## 评分回归
+
+使用提交 `1779166` 的旧评分实现和 `astock.rating.engine` 在同一固定备份上计算。结果按 `code` 升序，列严格为：
+
+```text
+code,name,rate_date,value_score,momentum_score,quality_score,total_score,rating
+```
+
+结果以 UTF-8 CSV 序列化：固定列顺序、LF（`\n`）换行、缺失值 `<NA>`；对完整字节流计算 SHA-256。旧、新结果逐行逐值精确比较，不使用浮点近似。
+
+| 项目 | 结果 |
+| --- | --- |
+| 行数 | 5205 |
+| 评级日期 | `2026-07-24` |
+| 稳定哈希 | `e9ccb37f5a69e29347d00d5d50b0d358ddc822f024d6405518dc890951c51f4d` |
+| 各档数量（A/B/C/D/F） | 270 / 1383 / 1900 / 1412 / 240 |
+
+前 20 名代码（`total_score` 降序、`code` 升序处理同分）：
+
+```text
+603198,600519,000975,600351,000807,300628,600809,688578,000568,300434,
+002027,002128,600993,600167,002304,002832,600938,300832,603508,002884
+```
+
+## 事后收益回归
+
+测试从 `git show 1779166:rating_backtest.py` 载入旧实现，并以固定 `datetime.now() = 2026-07-25 12:00:00` 分别运行旧、新实现。两者都在各自的临时备份副本上运行 `compute_performance(lookback_days=90)`。
+
+稳定业务输出排除 `id` 和 `computed_at`，列严格为：
+
+```text
+code,rate_date,rating,total_score,value_score,momentum_score,quality_score,
+close_on_rate,return_5d,return_10d,return_20d,return_60d
+```
+
+结果按 `code, rate_date` 升序。UTF-8 CSV 使用固定列顺序、LF 换行、NULL `<NULL>`、浮点 `format(value, '.17g')`，再计算 SHA-256；同时对数据库查询所得的每一行 tuple 做精确比较。测试记录旧、新写入/更新行数、列名和哈希，不接受近似比较。
+
+| 项目 | 旧实现 | 新实现 |
 | --- | ---: | ---: |
-| 行数 | 5205 | 5205 |
-| 评级列 | `code,name,rate_date,value_score,momentum_score,quality_score,total_score,rating` | `code,name,rate_date,value_score,momentum_score,quality_score,total_score,rating` |
-| 评级日期 | `2026-07-24` | `2026-07-24` |
-| 稳定哈希 | `e9ccb37f5a69e29347d00d5d50b0d358ddc822f024d6405518dc890951c51f4d` | `e9ccb37f5a69e29347d00d5d50b0d358ddc822f024d6405518dc890951c51f4d` |
-| 各档数量（A/B/C/D/F） | 270 / 1383 / 1900 / 1412 / 240 | 270 / 1383 / 1900 / 1412 / 240 |
+| 写入/更新行数 | 23712 | 23712 |
+| 业务列行数 | 23712 | 23712 |
+| 稳定哈希 | `ea2ec29705ac080ba6ec780874433c24e3c20aff39d3ecb33615bdfff2fef7ad` | `ea2ec29705ac080ba6ec780874433c24e3c20aff39d3ecb33615bdfff2fef7ad` |
 
-迁移前前 20 名代码（`total_score` 降序、`code` 升序处理同分）：
+可复现命令：
 
-`603198, 600519, 000975, 600351, 000807, 300628, 600809, 688578, 000568, 300434, 002027, 002128, 600993, 600167, 002304, 002832, 600938, 300832, 603508, 002884`
-
-迁移后前 20 名代码与迁移前完全相同。以排序后的八列 CSV 逐单元格比较，结果为 **5205 / 5205 行完全一致**；没有浮点近似豁免。
-
-事后收益模块在由该固定备份创建的临时隔离副本上运行 `compute_performance(lookback_days=90)`；该操作只写临时库，不写备份或生产库。该隔离运行更新并读取 `23712` 行，稳定哈希为 `e27db62e5117c3b20cfa05c4713dcc696c3e35cffc1a3556410ed9c3f797e44b`。结果与迁移前源文件的 SQL 和计算循环保持不变（仅将数据库导入改为 `astock.db.connection`，CLI 参数解析留在兼容包装器）；完整自动测试覆盖该模块的公开函数导入与回归库安全。
+```bash
+PYTHONPYCACHEPREFIX="$(mktemp -d)" python -m unittest discover -s tests -v
+```
