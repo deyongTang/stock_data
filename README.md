@@ -1,4 +1,4 @@
-# A股数据库项目
+# A股量化研究系统
 
 一个基于 SQLite + akshare 的A股数据抓取/存储项目，用于量化选股和回测。
 
@@ -9,23 +9,7 @@
 - 我已经验证过：数据库建表、写入、查询的逻辑用模拟数据跑通了，没有问题。
 - 真实的股票数据抓取，需要你在自己电脑（能正常访问外网）上跑 `main.py`。
 
-## 项目结构
-
-```
-a_stock_db/
-├── schema.sql          建表SQL（含 stock_rating 评级表）
-├── db.py                数据库连接/初始化
-├── fetch_basic.py        抓股票基本信息（代码、名称、市值）
-├── fetch_daily.py        抓日线行情（开高低收、成交量、涨跌幅）
-├── fetch_financial.py    抓财务指标（ROE、每股收益、负债率）
-├── rating.py              规则打分核心逻辑（价值/动量/质量三因子）
-├── rate_stocks.py         批量评级脚本（规则打分 + 可选大模型点评）
-├── llm_rating.py          组装股票上下文，调用Claude API生成点评
-├── mcp_server.py          MCP server，供Claude Desktop/Code等大模型客户端检索/评级
-├── main.py                一键运行入口（抓数据+跑评级）
-├── query_examples.py      选股/回测查询示例
-└── requirements.txt
-```
+核心 Python 包位于 `src/astock/`；根目录脚本在过渡期保留为兼容入口。正式文档见 [docs/README.md](docs/README.md)，数据库、日志和报告均为本地运行数据。
 
 ## 快速开始
 
@@ -50,13 +34,13 @@ python main.py --start 20190101 --end 20260709
 python fetch_basic.py                          # 先把全市场代码列表建好（这个接口一次性返回，很快）
 python fetch_daily.py --codes 600519,000001,300750 --start 20240101
 python fetch_financial.py --codes 600519,000001,300750
-python focus_pool.py                              # 更新 focus_pool.json 中的重点股票池
+python focus_pool.py                              # 更新 config/focus_pool.json 中的重点股票池
 python focus_pool.py --skip-flow --skip-boards   # 东财限流时的轻量日更
 python focus_pool.py --financial-only             # 只补新披露财务报告
 python query_examples.py                       # 跑一下选股示例
 ```
 
-重点池自动更新（macOS）：已提供 `launchd/com.stockdata.focus-pool.plist`，每个工作日 18:15 自动执行 `focus_pool.py`。日志保存在 `logs/focus_pool.launchd.out.log` 和 `logs/focus_pool.launchd.err.log`。
+重点池自动更新（macOS）：已提供 `deploy/launchd/com.stockdata.focus-pool.plist`，每个工作日 18:15 自动执行 `focus_pool.py`。日志保存在 `logs/focus_pool.launchd.out.log` 和 `logs/focus_pool.launchd.err.log`。
 每次运行都会先检查重点池近 250 个本地交易日的缺失日线和不完整 OHLCV 字段，自动把最早缺口纳入回补；更新后复检行情、财务核心字段、估值快照和新闻覆盖，并将未修复项写入 `fetch_log` 的 `focus_pool_audit` 任务。
 
 ## 股票评级：规则打分 + 大模型点评
