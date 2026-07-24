@@ -15,6 +15,7 @@
 
 - [代码结构与仓库重组计划](plans/repository-reorganization.md)
 - [P0-01：版本保护与数据库迁移框架](plans/tasks/P0-01-engineering-guardrails.md)
+- [REF-001：建立Python包结构、文档目录与兼容入口](plans/tasks/REF-001-package-and-doc-layout.md)
 - [数据库备份与迁移操作手册](operations/database-backup-and-migrations.md)
 
 现有根目录文档将在研发任务 `REF-001` 中迁移；迁移前仍以根目录原文件为准，避免在没有版本保护时直接移动文件。
