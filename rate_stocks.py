@@ -12,32 +12,13 @@ rate_stocks.py - 批量跑规则评级，写入 stock_rating 表
 
 import argparse
 
-from db import get_conn
-from rating import compute_ratings
+from _compat import enable_src_package
 
+enable_src_package()
 
-def save_ratings(df):
-    if df.empty:
-        print("没有可评级的数据，请确认 daily_quote / financial_indicator 是否已有数据")
-        return
-
-    rows = list(
-        df[["code", "rate_date", "value_score", "momentum_score", "quality_score", "total_score", "rating"]]
-        .itertuples(index=False, name=None)
-    )
-    with get_conn() as conn:
-        conn.executemany(
-            """
-            INSERT INTO stock_rating (code, rate_date, value_score, momentum_score, quality_score, total_score, rating)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(code, rate_date) DO UPDATE SET
-                value_score=excluded.value_score, momentum_score=excluded.momentum_score,
-                quality_score=excluded.quality_score, total_score=excluded.total_score,
-                rating=excluded.rating
-            """,
-            rows,
-        )
-    print(f"已写入 {len(rows)} 条评级记录（评级日期: {df['rate_date'].iloc[0]}）")
+from astock.db.connection import get_conn
+from astock.rating.engine import compute_ratings
+from astock.rating.persistence import save_ratings
 
 
 def run_llm_comments(df, top_n=None):

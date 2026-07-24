@@ -22,7 +22,7 @@ from datetime import datetime
 
 import pandas as pd
 
-from db import get_conn
+from astock.db.connection import get_conn
 
 # 三个因子的权重，加起来等于1，可以按自己的偏好调整
 WEIGHTS = {"value": 0.3, "momentum": 0.3, "quality": 0.4}

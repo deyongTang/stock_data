@@ -25,13 +25,13 @@ Claude会自动调用下面这几个工具函数取数据。
 """
 
 import re
-from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 
 from db import get_conn
 from rating import compute_ratings
 from rate_stocks import save_ratings
+from astock.config import schema_path
 
 mcp = FastMCP("a-stock-db")
 
@@ -51,8 +51,7 @@ def get_schema() -> str:
     大模型在写SQL之前应该先调用这个工具了解有哪些表、哪些字段，
     这是实现"text-to-SQL"的关键一步——不给schema，模型只能瞎猜字段名。
     """
-    schema_path = Path(__file__).parent / "schema.sql"
-    return schema_path.read_text(encoding="utf-8")
+    return schema_path().read_text(encoding="utf-8")
 
 
 @mcp.tool()

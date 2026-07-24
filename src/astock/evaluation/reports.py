@@ -17,10 +17,8 @@ from pathlib import Path
 import pandas as pd
 from scipy import stats
 
-from db import get_conn
-from rating import WEIGHTS as CURRENT_WEIGHTS   # 读取当前权重，保持与 rating.py 同步
-
-
+from astock.db.connection import get_conn
+from astock.rating.engine import WEIGHTS as CURRENT_WEIGHTS   # 读取当前权重，保持与 rating.py 同步
 def load_performance(horizon: int, min_samples: int) -> pd.DataFrame:
     col = f"return_{horizon}d"
     with get_conn() as conn:
@@ -206,7 +204,3 @@ def main() -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(report, encoding="utf-8")
     print(f"\n✅ 报告已保存：{out}")
-
-
-if __name__ == "__main__":
-    main()

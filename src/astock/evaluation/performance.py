@@ -6,12 +6,11 @@
     python rating_backtest.py --lookback 180
 """
 
-import argparse
 from datetime import datetime, timedelta
 
 import pandas as pd
 
-from db import get_conn, init_db, log_fetch
+from astock.db.connection import get_conn, log_fetch
 
 HORIZONS = [5, 10, 20, 60]   # 前瞻收益窗口（交易日数）
 
@@ -126,12 +125,3 @@ def compute_performance(lookback_days: int = 90) -> int:
     log_fetch("rating_backtest", None, "success",
               f"upsert {n} rows, lookback={lookback_days}d")
     return n
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="计算历史评级的事后收益")
-    parser.add_argument("--lookback", type=int, default=90,
-                        help="回看多少个日历天（默认90）")
-    args = parser.parse_args()
-    init_db()
-    compute_performance(args.lookback)

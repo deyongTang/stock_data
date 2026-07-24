@@ -10,16 +10,17 @@ Java类比：
 """
 
 import sqlite3
-from pathlib import Path
 from contextlib import contextmanager
 
+from astock.config import database_path, schema_path
+
 # 数据库文件路径，和Java里配置 application.yml 的 jdbc url 是一个意思
-DB_PATH = Path(__file__).parent / "a_stock.db"
-SCHEMA_PATH = Path(__file__).parent / "schema.sql"
+DB_PATH = database_path()
+SCHEMA_PATH = schema_path()
 
 
 @contextmanager
-def get_conn():
+def get_conn(*, allow_create: bool = False):
     """
     获取数据库连接的上下文管理器。
     用法：
@@ -27,6 +28,10 @@ def get_conn():
             conn.execute(...)
     等价于Java的 try (Connection conn = ...) { ... }
     """
+    if not allow_create and not DB_PATH.exists():
+        raise FileNotFoundError(
+            f"数据库不存在: {DB_PATH}。请先显式运行 init_db()，或设置 ASTOCK_DB_PATH 指向已有数据库。"
+        )
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row  # 让查询结果可以像dict一样按列名取值，类似ResultSet
     conn.execute("PRAGMA foreign_keys = ON")
@@ -45,7 +50,9 @@ def get_conn():
 
 def init_db():
     """执行schema.sql，创建所有表。类似Flyway跑一次migration脚本。"""
-    with get_conn() as conn:
+    if not SCHEMA_PATH.is_file():
+        raise FileNotFoundError(f"schema 文件不存在: {SCHEMA_PATH}")
+    with get_conn(allow_create=True) as conn:
         with open(SCHEMA_PATH, "r", encoding="utf-8") as f:
             conn.executescript(f.read())
     print(f"数据库已初始化: {DB_PATH}")

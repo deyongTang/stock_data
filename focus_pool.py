@@ -1,4 +1,4 @@
-"""更新 focus_pool.json 中重点股票的行情、财务、新闻与增强数据。
+"""更新 config/focus_pool.json 中重点股票的行情、财务、新闻与增强数据。
 
 用法：
     python3 focus_pool.py
@@ -17,7 +17,7 @@ from fetch_enrich import enrich_basic_and_quote, fetch_boards, fetch_capital_flo
 from fetch_financial import run as run_financial
 from fetch_news import run as run_news
 
-POOL_PATH = Path(__file__).with_name("focus_pool.json")
+POOL_PATH = Path(__file__).resolve().parent / "config" / "focus_pool.json"
 
 
 def load_codes(path: Path = POOL_PATH) -> list[str]:
@@ -170,8 +170,8 @@ def print_coverage(codes: list[str]) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="更新 focus_pool.json 中的重点研究股票")
-    parser.add_argument("--codes", help="逗号分隔代码；提供时不读取 focus_pool.json")
+    parser = argparse.ArgumentParser(description="更新 config/focus_pool.json 中的重点研究股票")
+    parser.add_argument("--codes", help="逗号分隔代码；提供时不读取 config/focus_pool.json")
     parser.add_argument("--start", help="日线起始日 YYYYMMDD；默认智能增量回补")
     parser.add_argument("--end", help="日线结束日 YYYYMMDD；默认今天")
     parser.add_argument("--financial-only", action="store_true", help="只刷新财务指标")
