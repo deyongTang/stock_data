@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / "src"
 BACKUP = ROOT / "var/backups/a_stock_pre_refactor_20260724.db"
 BACKUP_SHA256 = "a56719b3a4f5b8c4c48beddd474b3f87b2b38602df10e5758956803766686ace"
-RATING_HASH = "e9ccb37f5a69e29347d00d5d50b0d358ddc822f024d6405518dc890951c51f4d"
+RATING_HASH = "2bde950b5d356e52ed164e89a306dc96c6bee9254013c1ae0a480f6d4e5ae004"
 RATING_COLUMNS = [
     "code", "name", "rate_date", "value_score", "momentum_score", "quality_score", "total_score", "rating",
 ]
@@ -81,29 +81,47 @@ class RatingBehaviorTests(unittest.TestCase):
         self.assertEqual(sha256_file(BACKUP), BACKUP_SHA256)
         sys.path.insert(0, str(SRC))
 
-    def test_packaged_rating_matches_fixed_pre_refactor_baseline(self):
+    def test_packaged_rating_uses_verified_strict_cross_section(self):
         import astock.rating.engine as engine
+        from migrations.runner import apply
+        from tests.helpers.legacy_rating_formula import score_factor_input
 
-        @contextlib.contextmanager
-        def readonly_conn():
-            conn = sqlite3.connect(f"{BACKUP.resolve().as_uri()}?mode=ro", uri=True)
-            conn.row_factory = sqlite3.Row
+        with tempfile.TemporaryDirectory() as tempdir:
+            db_path = Path(tempdir) / "strict.db"
+            copy_backup(db_path)
+            apply(db_path, ROOT / "migrations")
+
+            original_get_conn = engine.get_conn
+            engine.get_conn = lambda: sqlite_context(db_path)
             try:
-                yield conn
+                result = engine.compute_ratings(as_of_date="2026-07-20").sort_values("code").reset_index(drop=True)
             finally:
-                conn.close()
+                engine.get_conn = original_get_conn
 
-        original_get_conn = engine.get_conn
-        engine.get_conn = readonly_conn
-        try:
-            result = engine.compute_ratings().sort_values("code").reset_index(drop=True)
-        finally:
-            engine.get_conn = original_get_conn
+            payload = result.to_csv(index=False, lineterminator="\n", na_rep="<NA>").encode("utf-8")
+            self.assertEqual(list(result.columns), RATING_COLUMNS)
+            self.assertEqual(len(result), 5177)
+            self.assertEqual(hashlib.sha256(payload).hexdigest(), RATING_HASH)
+            self.assertEqual(result.attrs["rating_run"]["momentum_base_date"], "2026-06-18")
+            reasons = dict((reason, sum(1 for _, item in result.attrs["rating_exclusions"] if item == reason)) for reason in ("no_quote_on_as_of", "no_momentum_base_quote"))
+            self.assertEqual(reasons, {"no_quote_on_as_of": 339, "no_momentum_base_quote": 20})
+            self.assertEqual(len(result) + sum(reasons.values()), 5536)
 
-        payload = result.to_csv(index=False, lineterminator="\n", na_rep="<NA>").encode("utf-8")
-        self.assertEqual(list(result.columns), RATING_COLUMNS)
-        self.assertEqual(len(result), 5205)
-        self.assertEqual(hashlib.sha256(payload).hexdigest(), RATING_HASH)
+            frozen = score_factor_input(result.attrs["factor_input"]).set_index("code")
+            new = result.set_index("code")
+            for column in ["value_score", "momentum_score", "quality_score", "total_score", "rating"]:
+                self.assertTrue(new[column].equals(frozen[column]), column)
+
+            conn = sqlite3.connect(db_path)
+            prices = {(code, trade_date): close for code, trade_date, close in conn.execute(
+                "SELECT code, trade_date, close FROM daily_quote WHERE trade_date IN (?, ?)",
+                ("2026-07-20", result.attrs["rating_run"]["momentum_base_date"]),
+            )}
+            for row in result.attrs["factor_input"].itertuples(index=False):
+                self.assertEqual(row.latest_close, prices[(row.code, "2026-07-20")])
+                self.assertEqual(row.close_20d_ago, prices[(row.code, "2026-06-18")])
+                self.assertEqual(row.mom_20d, (row.latest_close / row.close_20d_ago - 1) * 100)
+                self.assertEqual(row.pe_approx, row.latest_close / row.eps if row.eps is not None and row.eps > 0 else 9999)
 
     def test_performance_matches_legacy_implementation_exactly(self):
         legacy_source = subprocess.check_output(["git", "show", "1779166:rating_backtest.py"], cwd=ROOT, text=True)
