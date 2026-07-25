@@ -192,3 +192,39 @@ python daily_update.py --help
 8. 没有超出任务范围的业务修复或设计扩张。
 
 任一关键项不满足，REF-001退回返工；通过后才允许启动P0-02。
+
+## 九、验收结论
+
+> 验收日期：2026-07-25　验收人：总工程师
+
+研发提交：
+
+- `8a5f156 chore: add Python package scaffold`
+- `e01c820 refactor: move rating core behind compatibility wrappers`
+- `00d11ad docs: organize project documentation`
+- `d336519 fix: make astock runtime paths explicit`
+- `cfca66a test: add REF-001 behavior regression coverage`
+- `4fd8bde test: pin performance regression baseline`
+- `026d3d7 docs: complete REF-001 acceptance documentation`
+
+总工程师独立复验结果：
+
+| 验收项 | 结果 |
+|---|---|
+| 生产库 schema 与数据未变化 | 通过。`PRAGMA integrity_check` 为 `ok`；11 张业务表与基线一致；无迁移记录表，说明未对生产库执行任何迁移；`schema.sql` 自 `93ee7b9` 以来无提交 |
+| 固定备份库评级结果逐行一致 | 通过。备份 SHA-256 与报告一致；评分哈希 `e9ccb37f…` 与收益哈希 `ea2ec297…` 均由测试重新校验 |
+| 原入口与 MCP 契约未破坏 | 通过。`db`/`rating`/`rating_backtest`/`strategy_review` 可导入；五个脚本 `--help` 全部正常；`mcp_server.py` 自基线仅有 `schema_path()` 一处路径改动，工具名、参数与返回结构未变 |
+| 包内无对根目录包装器的反向依赖 | 通过。`src/` 下无任何根模块导入 |
+| 文档可从 `docs/README.md` 找到 | 通过。旧路径引用仅存在于计划/任务文档的迁移映射表中，属预期 |
+| 测试全部通过且不访问外网 | 通过。`python -m unittest discover -s tests -v`：11 项全部 OK，耗时 7.5 秒 |
+| Git 提交粒度清晰、运行数据未被追踪 | 通过。工作区干净；`.db`/`logs/`/`reports/`/`var/` 均未入库 |
+| 无超范围修改 | 通过。评分公式、权重、档位、SQL 语义与抓取逻辑均未变动 |
+
+**REF-001 通过。R1、R2 完成，允许启动 P0-02。**
+
+遗留事项（不阻塞放行，登记跟踪）：
+
+1. Ruff 未执行，环境缺失且禁止联网安装，顺延至有依赖环境时补做。
+2. 根目录兼容包装器按计划保留至 R4 部署切换稳定后再删。
+3. 运行数据仍在根目录 `a_stock.db`/`logs/`/`reports/`，按计划属 R5 范围。
+4. `tests/integration/test_rating_behavior.py` 的哈希基线绑定的是**缺陷实现**，P0-02 修复后必然失效，处置方式已在 P0-02 任务单中规定，研发不得自行删除。
