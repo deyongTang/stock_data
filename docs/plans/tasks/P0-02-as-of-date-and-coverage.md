@@ -285,6 +285,34 @@ stock_basic 总数 = 本次评级数 + Σ 各原因排除数
 - 不接入外部交易日历数据源。
 - 不重算或删除历史评级与 `rating_performance`。
 - 不对生产数据库执行变更。
+
+### 如何验证"生产库未被研发改动"（2026-07-25 修订）
+
+**不要用整库 SHA-256 判断。** 该口径已导致一次误报阻塞，原因是它检验了研发无法控制的东西：
+
+- 任何其他进程、会话或用户的日常同步都可能在任意时刻写库；
+- `fetch_log` 是**只增的审计表**，每次抓取都会追加行，属正常增长；
+- WAL 检查点本身就会改变主库文件字节，即使没有逻辑写入。
+
+改为按表核对业务数据，`fetch_log` 的增长明确允许：
+
+```sql
+-- 业务表行数必须与开工时一致
+SELECT 'daily_quote', COUNT(*) FROM daily_quote
+UNION ALL SELECT 'stock_rating', COUNT(*) FROM stock_rating
+UNION ALL SELECT 'financial_indicator', COUNT(*) FROM financial_indicator
+UNION ALL SELECT 'rating_performance', COUNT(*) FROM rating_performance
+UNION ALL SELECT 'stock_basic', COUNT(*) FROM stock_basic;
+
+-- P0-02 的三张新表在生产库中必须不存在（直到总工程师批准迁移）
+SELECT name FROM sqlite_master WHERE type='table'
+  AND name IN ('market_calendar','rating_run','rating_exclusion');
+
+-- stock_rating 建表语句必须未变
+SELECT sql FROM sqlite_master WHERE name = 'stock_rating';
+```
+
+若业务表行数变化或新表意外出现，才是真的越线，停下报告。`fetch_log` 变多不用报告。
 - 不新增统一 CLI 业务命令（R4）。
 - 不移动运行数据到 `var/`（R5）。
 - 不访问外部网络，不安装依赖。
@@ -351,7 +379,7 @@ sqlite3 <副本> "SELECT as_of_date, model_version, data_quality, coverage_ratio
 4. `rating_run` 可查出本次 `as_of_date`、动量基准日、覆盖率、门槛、评级数与排除数；被评级股票在动量基准日全部有行情。
 5. 4.8 的三条验证全部通过：打分层同截面对照逐值一致、输入层对源数据可核、股票数守恒；行为变更报告能逐项解释差异来源。**不以"与旧存量评级逐值一致"作为验收依据**——该要求数学上不成立，已废除。
 6. 历史 6 个评级日在 `rating_run` 中全部登记为 `invalid_stale_price`，`stale_count` 与 4.7 表格一致；`strategy_review` 排除后显式报告"可用评级日 0 个"，不回退到使用全部数据。
-7. 变更在副本上可前滚，`DROP TABLE` 可完全回退，生产库未被研发改动。
+7. 变更在副本上可前滚，`DROP TABLE` 可完全回退；生产库业务表行数未变、三张新表未出现、`stock_rating` 建表语句未变。**不以整库 SHA-256 作为判据**（见第五节的口径说明）。
 8. 全部测试通过，不访问外网，不写生产库。
 9. 无超出任务范围的修改。
 
