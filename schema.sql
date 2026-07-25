@@ -181,3 +181,41 @@ CREATE TABLE IF NOT EXISTS rating_performance (
 );
 CREATE INDEX IF NOT EXISTS idx_rperf_date   ON rating_performance(rate_date);
 CREATE INDEX IF NOT EXISTS idx_rperf_rating ON rating_performance(rate_date, rating);
+
+-- 12. 本地行情完整度日历：由 daily_quote 派生，不是权威交易日历。
+CREATE TABLE IF NOT EXISTS market_calendar (
+    trade_date     TEXT PRIMARY KEY,   -- YYYY-MM-DD
+    quote_count    INTEGER NOT NULL,   -- 该日 daily_quote 实际条数
+    universe_size  INTEGER NOT NULL,   -- 过去 30 个自然日内出现过行情的不同股票数
+    coverage_ratio REAL    NOT NULL,   -- quote_count / universe_size
+    is_complete    INTEGER NOT NULL,   -- 本地行情覆盖率达到门槛则为 1
+    source         TEXT    NOT NULL DEFAULT 'derived_from_daily_quote',
+    computed_at    TEXT    DEFAULT (datetime('now', 'localtime'))
+);
+
+-- 13. 评级跑批的时间截面与数据质量登记。
+CREATE TABLE IF NOT EXISTS rating_run (
+    run_id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    as_of_date          TEXT NOT NULL,
+    model_version       TEXT NOT NULL DEFAULT 'rule3f-v1',
+    data_quality        TEXT NOT NULL,   -- verified / legacy_unverified / invalid_stale_price
+    momentum_base_date  TEXT,
+    universe_size       INTEGER,
+    quote_count         INTEGER,
+    coverage_ratio      REAL,
+    gate_threshold      REAL,
+    rated_count         INTEGER NOT NULL,
+    excluded_count      INTEGER,
+    code_version        TEXT,
+    config_json         TEXT,
+    created_at          TEXT DEFAULT (datetime('now', 'localtime')),
+    UNIQUE(as_of_date, model_version)
+);
+
+-- 14. 本次跑批因价格缺失而未参与评级的股票。
+CREATE TABLE IF NOT EXISTS rating_exclusion (
+    run_id  INTEGER NOT NULL,
+    code    TEXT    NOT NULL,
+    reason  TEXT    NOT NULL,   -- no_quote_on_as_of / no_momentum_base_quote
+    PRIMARY KEY (run_id, code)
+);
