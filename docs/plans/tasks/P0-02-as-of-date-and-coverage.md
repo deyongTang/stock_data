@@ -153,15 +153,49 @@ P0-05 需要把唯一键改为包含 `model_version`，SQLite 改约束只能建
 
 ### 4.7 历史评级日质量登记
 
-历史 6 个评级日全部产生于缺陷实现之下，为每个日期在 `rating_run` 补录一行，**不修改 `stock_rating` 的任何数据**：
+> 本节于 2026-07-25 修订。原判据为"实测覆盖率 < 95%"，与同段"预计 07-21 列入"自相矛盾（07-21 实测 95.75%，在门槛之上），且判据本身选错了口径。修订后不再使用百分比阈值。
+
+**判据：该评级日只要存在一条使用过期价格的评级（`stale_count > 0`），即为 `invalid_stale_price`。**
+
+覆盖率门槛（95%）用于判断"今天的数据是否完整到可以出评级"，因为新引擎会把缺行情的股票排除出截面。历史分类回答的是另一个问题："这批已经产出的旧评级能否用于策略结论"，而旧引擎**不排除**任何股票，它把过期价格当作当日价格写了进去。两个问题判据不同，不能共用同一个百分比。
+
+生产库实测（含脏评级条数）：
+
+| 评级日 | 评级数 | 脏评级数 | 覆盖率 | 分类 |
+|---|---:|---:|---:|---|
+| 2026-07-09 | 5203 | 9 | 99.83% | `invalid_stale_price` |
+| 2026-07-14 | 5204 | 7 | 99.87% | `invalid_stale_price` |
+| 2026-07-20 | 5204 | 7 | 99.87% | `invalid_stale_price` |
+| 2026-07-21 | 5204 | 221 | 95.75% | `invalid_stale_price` |
+| 2026-07-22 | 5204 | 5145 | 1.13% | `invalid_stale_price` |
+| 2026-07-23 | 5205 | 2064 | 60.35% | `invalid_stale_price` |
+
+**6 个历史日期全部命中，无一例外。** 判据不是"脏数据比例是否过高"，而是"这一天的横截面是否被污染"：三个因子分都是全市场分位数排名，只要有一只股票用错价格，它在排序中的位置就会挤动其他所有股票的分数。7 条脏数据不是"影响 7 只股票"，而是让那一天全部 5204 个分数都带上轻微偏移。因此不存在"脏一点点还能用"的评级日。
+
+判定 SQL（研发直接使用，不要自行改写口径）：
+
+```sql
+SELECT r.rate_date,
+       COUNT(*) AS rated_count,
+       SUM(CASE WHEN q.code IS NULL THEN 1 ELSE 0 END) AS stale_count,
+       ROUND(1.0*SUM(CASE WHEN q.code IS NOT NULL THEN 1 ELSE 0 END)/COUNT(*), 4) AS coverage_ratio
+FROM stock_rating r
+LEFT JOIN daily_quote q ON q.code = r.code AND q.trade_date = r.rate_date
+GROUP BY r.rate_date;
+```
+
+为每个日期在 `rating_run` 补录一行，**不修改 `stock_rating` 的任何数据**：
 
 - `model_version` 写 `legacy-unknown`，表明该批评级的模型定义已无法追溯；
-- `coverage_ratio` 用第三节的复核 SQL 实测回填；
-- 实测覆盖率 < 95% → `data_quality = 'invalid_stale_price'`（预计 2026-07-21、07-22、07-23）；
-- 其余 → `data_quality = 'legacy_unverified'`（覆盖率达标不代表动量窗口正确）；
+- `data_quality` 按上述判据写入；
+- `coverage_ratio`、`rated_count` 用上面的 SQL 实测回填；
 - `momentum_base_date`、`gate_threshold`、`config_json` 等无法追溯的字段留空。
 
-`strategy_review.py` 与 `src/astock/evaluation/` 的报告输出改为连接 `rating_run`，默认排除 `data_quality = 'invalid_stale_price'` 的评级日，并在报告中显示被排除的日期数。`rating_performance` 表本次不改结构、不重算。
+`legacy_unverified` 类别保留定义但**当前没有任何历史行命中**。它留给 P0-06 重算历史评级后的批次：那批价格是干净的，但在 P0-04 完成前财务数据仍无真实披露日，因此不能算 `verified`。研发本次不得为了"让两个类别都有数据"而调整判据。
+
+`strategy_review.py` 与 `src/astock/evaluation/` 的报告输出改为连接 `rating_run`，默认排除 `data_quality = 'invalid_stale_price'` 的评级日。**排除后可用评级日为 0，报告将没有任何策略结论可算——这是正确结果，不是缺陷。** 报告此时必须显式输出"可用评级日 0 个，全部历史评级已因过期价格作废，等待 P0-02 后产生的新评级"，不得回退到使用全部数据，也不得静默输出空表。
+
+`rating_performance` 表本次不改结构、不重算。
 
 **不重算历史评级。** 无前视的历史重建依赖 P0-04 的财务披露时间，将在 G1、G2 通过后作为独立任务执行。
 
@@ -252,7 +286,7 @@ sqlite3 <副本> "SELECT as_of_date, model_version, data_quality, coverage_ratio
 3. 对 2026-07-22 这类不完整日期发起评级时，不写入任何评级，`fetch_log` 有失败记录，退出码为 2。
 4. `rating_run` 可查出本次 `as_of_date`、动量基准日、覆盖率、门槛、评级数与排除数；被评级股票在动量基准日全部有行情。
 5. 未被排除且动量窗口未变化的股票，三因子得分与旧实现逐值一致；行为变更报告能定量解释全部差异。
-6. 历史 6 个评级日在 `rating_run` 中登记正确，`strategy_review` 默认排除 `invalid_stale_price` 并披露排除情况。
+6. 历史 6 个评级日在 `rating_run` 中全部登记为 `invalid_stale_price`，`stale_count` 与 4.7 表格一致；`strategy_review` 排除后显式报告"可用评级日 0 个"，不回退到使用全部数据。
 7. 变更在副本上可前滚，`DROP TABLE` 可完全回退，生产库未被研发改动。
 8. 全部测试通过，不访问外网，不写生产库。
 9. 无超出任务范围的修改。
