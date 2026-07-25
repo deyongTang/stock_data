@@ -22,18 +22,28 @@ from astock.rating.engine import WEIGHTS as CURRENT_WEIGHTS   # 读取当前权�
 def load_performance(horizon: int, min_samples: int) -> pd.DataFrame:
     col = f"return_{horizon}d"
     with get_conn() as conn:
+        excluded_dates = conn.execute(
+            "SELECT COUNT(DISTINCT as_of_date) FROM rating_run "
+            "WHERE data_quality = 'invalid_stale_price'"
+        ).fetchone()[0]
         df = pd.read_sql_query(
             f"""
-            SELECT code, rate_date, rating, total_score,
-                   value_score, momentum_score, quality_score,
-                   {col} AS forward_return
-            FROM rating_performance
-            WHERE {col} IS NOT NULL
+            SELECT p.code, p.rate_date, p.rating, p.total_score,
+                   p.value_score, p.momentum_score, p.quality_score,
+                   p.{col} AS forward_return
+            FROM rating_performance p
+            JOIN rating_run r ON r.as_of_date = p.rate_date
+            WHERE p.{col} IS NOT NULL
+              AND r.data_quality != 'invalid_stale_price'
             """,
             conn,
         )
+    df.attrs["excluded_dates"] = excluded_dates
+    df.attrs["usable_dates"] = df["rate_date"].nunique() if not df.empty else 0
     if df.empty or len(df) < min_samples:
-        return pd.DataFrame()
+        empty = pd.DataFrame()
+        empty.attrs = df.attrs
+        return empty
     return df
 
 
@@ -88,6 +98,7 @@ def build_report(df: pd.DataFrame, grade_stats: pd.DataFrame,
         f"**分析区间**：{date_range}（共 {n_dates} 个评级日）  ",
         f"**前瞻收益窗口**：{horizon} 个交易日  ",
         f"**样本量**：{len(df):,} 条评级记录  ",
+        f"**已排除无效评级日**：{df.attrs.get('excluded_dates', 0)} 个  ",
         f"**市场同期平均收益**：{market_avg}%  ",
         "",
         "---",
@@ -189,6 +200,9 @@ def main() -> None:
 
     df = load_performance(args.horizon, args.min_samples)
     if df.empty:
+        if df.attrs.get("usable_dates") == 0 and df.attrs.get("excluded_dates", 0):
+            print("可用评级日 0 个，全部历史评级已因过期价格作废，等待 P0-02 后产生的新评级")
+            return
         print(f"⚠️  有效样本不足（需要 {args.min_samples} 条 {args.horizon} 日收益记录）")
         print(f"请在评级日期 +{args.horizon} 个交易日后再运行，或先运行 rating_backtest.py 补充数据。")
         return

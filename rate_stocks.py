@@ -17,7 +17,7 @@ from _compat import enable_src_package
 enable_src_package()
 
 from astock.db.connection import get_conn
-from astock.rating.engine import compute_ratings
+from astock.rating.engine import RatingGateError, compute_ratings
 from astock.rating.persistence import save_ratings
 
 
@@ -43,11 +43,16 @@ def run_llm_comments(df, top_n=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--as-of", type=str, default=None, help="评级数据截止日 YYYY-MM-DD")
     parser.add_argument("--with-llm", action="store_true", help="规则打分之后再跑大模型点评")
     parser.add_argument("--top", type=int, default=None, help="只对得分最高的N只跑大模型点评")
     args = parser.parse_args()
 
-    result = compute_ratings()
+    try:
+        result = compute_ratings(as_of_date=args.as_of)
+    except RatingGateError as error:
+        print(error)
+        raise SystemExit(2) from error
     save_ratings(result)
 
     # 每次评级后自动更新事后收益（90天回看窗口），为策略优化积累数据
