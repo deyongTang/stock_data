@@ -17,11 +17,13 @@
 - [项目总体计划](plans/project-plan.md)
 - [P0-01：版本保护与数据库迁移框架](plans/tasks/P0-01-engineering-guardrails.md)
 - [REF-001：建立Python包结构、文档目录与兼容入口](plans/tasks/REF-001-package-and-doc-layout.md)
+- [P0-02：评级日期对齐与行情覆盖率门槛](plans/tasks/P0-02-as-of-date-and-coverage.md)
 - [数据库备份与迁移操作手册](operations/database-backup-and-migrations.md)
 - [使用指南](operations/user-guide.md)
 - [模型选型建议](governance/model-selection.md)
 - [仓库目录说明](architecture/repository-layout.md)
 - [ADR-0001：Python 包布局](decisions/ADR-0001-python-package-layout.md)
+- [ADR-0002：评级日采用严格时间截面对齐](decisions/ADR-0002-point-in-time-rating-date.md)
 - [REF-001 行为对比](architecture/ref-001-behavior-comparison.md)
 - [研究文档说明](research/README.md)
 
