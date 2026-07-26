@@ -24,7 +24,8 @@
 - [仓库目录说明](architecture/repository-layout.md)
 - [ADR-0001：Python 包布局](decisions/ADR-0001-python-package-layout.md)
 - [ADR-0002：评级日采用严格时间截面对齐](decisions/ADR-0002-point-in-time-rating-date.md)
-- [REF-001 行为对比](architecture/ref-001-behavior-comparison.md)
+- [REF-001 行为对比](architecture/ref-001-behavior-comparison.md)（基线已被 P0-02 作废）
+- [P0-02 行为变更](architecture/p0-02-behavior-change.md)
 - [研究文档说明](research/README.md)
 
 ## 维护规则
