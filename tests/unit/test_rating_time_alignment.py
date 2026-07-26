@@ -1,5 +1,7 @@
 import contextlib
+import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -91,3 +93,42 @@ class RatingTimeAlignmentTests(unittest.TestCase):
             engine.compute_ratings(as_of_date="2026-01-21")
         with self.assertRaises(engine.RatingGateError):
             engine.compute_ratings(as_of_date="2026-02-01", gate_threshold=0.5)
+
+    def test_cli_gate_returns_two_without_writing_ratings(self):
+        env = os.environ.copy()
+        env.update({
+            "ASTOCK_DB_PATH": str(self.db_path),
+            "ASTOCK_SCHEMA_PATH": str(ROOT / "schema.sql"),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        })
+        before = sqlite3.connect(self.db_path).execute("SELECT COUNT(*) FROM stock_rating").fetchone()[0]
+        result = subprocess.run(
+            [sys.executable, "rate_stocks.py", "--as-of", "2026-01-21"],
+            cwd=ROOT, env=env, text=True, capture_output=True, check=False,
+        )
+        after_conn = sqlite3.connect(self.db_path)
+        try:
+            after = after_conn.execute("SELECT COUNT(*) FROM stock_rating").fetchone()[0]
+            log = after_conn.execute(
+                "SELECT task_name, status FROM fetch_log ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        finally:
+            after_conn.close()
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(before, after)
+        self.assertEqual(log, ("rating_gate", "failed"))
+
+    def test_historical_backfill_is_idempotent(self):
+        from migrations.runner import apply
+
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "INSERT INTO stock_rating (code, rate_date, rating) VALUES ('000001', '2026-01-21', 'A')"
+            )
+        apply(self.db_path, ROOT / "migrations")
+        apply(self.db_path, ROOT / "migrations")
+        with sqlite3.connect(self.db_path) as conn:
+            rows = conn.execute(
+                "SELECT model_version, data_quality, rated_count FROM rating_run WHERE as_of_date='2026-01-21'"
+            ).fetchall()
+        self.assertEqual(rows, [("legacy-unknown", "legacy_unverified", 1)])
