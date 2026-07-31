@@ -66,3 +66,22 @@ sqlite3 /tmp/a_stock_migration_trial.db "PRAGMA integrity_check;"
 均为 `60a14a4dab55486faa8c5b958ebe1b3cfd5c77615804f17622e4c6f22433f861`；
 迁移执行器从未指向生产库。自动测试仅使用
 `tempfile.TemporaryDirectory()` 内创建的 SQLite 数据库。
+
+## P0-02a 生产应用记录
+
+执行日期：2026-07-31。应用前确认无运行中的数据写入任务，并通过 SQLite online backup API 创建：
+
+| 项目 | 路径 | 大小 | SHA-256 | `integrity_check` |
+| --- | --- | ---: | --- | --- |
+| 应用前生产库 | `a_stock.db` | 121,528,320 bytes | `ea875b7d10f9040fad8d4600b4a888e9f3cf6f6469d14d3c2d55448ea1990505` | `ok` |
+| 应用前在线备份 | `var/backups/a_stock_pre_p002a_20260731.db` | 121,528,320 bytes | `ef578ecd30a70ab8dc3bc26b5b66475548cc052bd5391f088c8238c7c115ff98` | `ok` |
+
+在线备份可能重排 SQLite 内部页，因此文件 SHA 不要求与在线源文件相同；五张关键表的逐行逻辑哈希在备份与源库之间一致。
+
+生产执行顺序为：确认 `0001 pending` → 回填 dry-run → 应用纯 DDL 的 `0001` → 确认 `0001 applied` → 正式回填一次 → 再次 dry-run。结果：
+
+- `rating_run` 从 2 行变为 8 行，新增 6 行均为 `legacy-unknown / invalid_stale_price`；
+- 两个 `rule3f-v1 / verified` 日期没有生成 legacy 重复行；
+- `stock_rating`、`rating_performance`、`rating_exclusion` 行数和逻辑哈希未变化；
+- 未登记评级日为 0，`market_calendar` 与 `daily_quote` 最大日期均为 `2026-07-31`；
+- 应用后 `PRAGMA integrity_check` 为 `ok`。

@@ -1,6 +1,6 @@
 # P0-02a：数据回填与 DDL 分离，补齐质量登记
 
-> 状态：验收返工中
+> 状态：已验收并生产应用（2026-07-31）
 > 优先级：P0 补丁 / P0-03 之前
 > 设计与验收：总工程师
 > 实施：研发工程师
@@ -145,11 +145,23 @@ python strategy_review.py   # 指向副本运行
 2. 回填命令连续执行两次，`rating_run`、`rating_exclusion`、`market_calendar` 三表内容完全一致。
 3. 每个历史评级日按 `stale_count > 0` 判据正确登记；**2026-07-24 和 2026-07-29 均只保留 `rule3f-v1 / verified`，不出现 `legacy-unknown` 重复行**。
 4. `market_calendar` 最大日期等于 `daily_quote` 最大日期。
-5. `strategy_review` 同时报告三个数：因 `invalid_stale_price` 排除的日期数、因缺少登记排除的日期数、可用日期数；可用为 0 时仍显式说明。
+5. `strategy_review` 同时报告四个数：因 `invalid_stale_price` 排除的日期数、因缺少登记排除的日期数、质量登记可用日期数、实际具有成熟收益并进入分析的日期数；数据为空时也必须先披露。
 6. 全部测试通过且不访问外网；新增测试覆盖护栏（已有 `verified` 登记的日期不被重复登记）与幂等性。
 7. 生产库业务表行数未变，未被执行迁移、回填或评级。
 8. 无超出任务范围的修改。
 
-## 九、总工程师后续动作（研发不执行）
+## 九、总工程师生产应用记录
 
-验收通过后，由总工程师在生产库依次执行：补齐迁移账本 → 运行回填。两步都需事先备份并经用户批准；2026-07-29 的合格评级已经存在，不再补评。
+2026-07-31 经用户批准后，总工程师完成生产应用：
+
+- 终止并确认退出自 2026-07-23 遗留的 `daily_update.py` 进程；
+- 创建在线备份 `var/backups/a_stock_pre_p002a_20260731.db`，大小 121,528,320 bytes，SHA-256 为 `ef578ecd30a70ab8dc3bc26b5b66475548cc052bd5391f088c8238c7c115ff98`，`integrity_check=ok`；
+- 生产库应用迁移 `0001`，账本 checksum 为 `b45e214c30ce7f06d68eeb04cf81076b443a57b664032add169cb21537b028a0`；
+- dry-run 确认 6 个历史日期待登记、2026-07-24 与 2026-07-29 两个 `verified` 日期跳过；
+- 正式回填一次，`rating_run` 从 2 行增至 8 行；再次 dry-run 时 8 个日期全部跳过；
+- 6 个历史日期均登记为 `legacy-unknown / invalid_stale_price`，未登记日期数和 verified/legacy 重叠日期数均为 0；
+- `stock_rating`、`rating_performance`、`rating_exclusion` 的行数与逻辑哈希在应用前后完全一致；
+- `market_calendar` 与 `daily_quote` 的最大日期均为 `2026-07-31`；
+- 生产只读报告输出质量统计 `6 / 0 / 2 / 0`，没有生成策略有效性结论。
+
+生产应用后 `PRAGMA integrity_check` 为 `ok`。2026-07-29 的合格评级已存在，未执行补评或历史重算。
