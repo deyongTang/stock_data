@@ -135,17 +135,19 @@ def enrich_basic_and_quote(codes):
                 # 与上面的流通股本校验一致：跨市场口径会造成流通市值大于总市值，不能当作 A 股流通市值使用。
                 if total_market_cap and float_market_cap and float_market_cap > total_market_cap * 1.02:
                     float_market_cap = None
-                cur = conn.execute(
-                    """
-                    UPDATE daily_quote SET amount=?, turnover=?
-                    WHERE code=? AND trade_date=?
-                    """,
-                    (
-                        v["amount_wan"] * 1e4 if v["amount_wan"] else None, v["turnover_pct"], code, trade_date,
-                    ),
-                )
-                n_quote += cur.rowcount
-                if cur.rowcount:
+                amount = v["amount_wan"] * 1e4 if v["amount_wan"] is not None else None
+                turnover = v["turnover_pct"]
+                # This field group is atomic: an incomplete snapshot must not
+                # erase historical values or falsely claim Tencent lineage.
+                if amount is not None and turnover is not None:
+                    cur = conn.execute(
+                        "UPDATE daily_quote SET amount=?, turnover=? WHERE code=? AND trade_date=?",
+                        (amount, turnover, code, trade_date),
+                    )
+                    n_quote += cur.rowcount
+                else:
+                    cur = None
+                if cur is not None and cur.rowcount:
                     conn.execute("""
                         INSERT INTO daily_quote_lineage (code,trade_date,amount_turnover_source,amount_turnover_fetched_at)
                         VALUES (?,?,'腾讯 qt.gtimg.cn',datetime('now','localtime'))
