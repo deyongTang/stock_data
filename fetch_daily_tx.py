@@ -20,6 +20,8 @@ import time
 from datetime import datetime, timedelta
 
 import akshare as ak
+import requests
+import pandas as pd
 
 from db import get_conn, log_fetch
 from fetch_daily import get_all_codes
@@ -33,6 +35,18 @@ def _tx_symbol(code: str) -> str:
     return None  # 北交所等腾讯接口不支持，返回None让调用方跳过
 
 
+def _fetch_qfq_history(symbol: str, start_date: str, end_date: str):
+    """Tencent fqkline endpoint: one HTTP request, unlike akshare's year loop."""
+    url = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get"
+    response = requests.get(url, params={"param": f"{symbol},day,{start_date},{end_date},640,qfq"}, timeout=15)
+    response.raise_for_status()
+    values = response.json().get("data", {}).get(symbol, {}).get("qfqday", [])
+    df = pd.DataFrame(values, columns=["date", "open", "close", "high", "low", "amount"])
+    for column in ("open", "close", "high", "low", "amount"):
+        df[column] = pd.to_numeric(df[column], errors="coerce")
+    return df
+
+
 def fetch_daily_tx_for_code(code: str, start_date: str, end_date: str):
     symbol = _tx_symbol(code)
     if symbol is None:
@@ -41,7 +55,7 @@ def fetch_daily_tx_for_code(code: str, start_date: str, end_date: str):
     # One request only: 400 calendar days reliably crosses normal holidays; a longer
     # suspension degrades to explicit missing prior-close rather than another source.
     context_start = (datetime.strptime(start_date, "%Y%m%d") - timedelta(days=400)).strftime("%Y%m%d")
-    df = ak.stock_zh_a_hist_tx(symbol=symbol, start_date=context_start, end_date=end_date, adjust="qfq")
+    df = _fetch_qfq_history(symbol, context_start, end_date)
     if df is None or df.empty:
         return 0
 
