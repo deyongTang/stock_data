@@ -22,24 +22,43 @@ from astock.rating.engine import WEIGHTS as CURRENT_WEIGHTS   # 读取当前权�
 def load_performance(horizon: int, min_samples: int) -> pd.DataFrame:
     col = f"return_{horizon}d"
     with get_conn() as conn:
-        excluded_dates = conn.execute(
-            "SELECT COUNT(DISTINCT as_of_date) FROM rating_run "
-            "WHERE data_quality = 'invalid_stale_price'"
-        ).fetchone()[0]
+        quality_counts = conn.execute(
+            """
+            WITH rating_dates AS (
+                SELECT DISTINCT rate_date FROM stock_rating
+            ), classified AS (
+                SELECT p.rate_date,
+                       EXISTS(SELECT 1 FROM rating_run r WHERE r.as_of_date = p.rate_date) AS has_registry,
+                       EXISTS(SELECT 1 FROM rating_run r WHERE r.as_of_date = p.rate_date
+                              AND r.data_quality = 'invalid_stale_price') AS is_invalid,
+                       EXISTS(SELECT 1 FROM rating_run r WHERE r.as_of_date = p.rate_date
+                              AND r.data_quality != 'invalid_stale_price') AS is_usable
+                FROM rating_dates p
+            )
+            SELECT SUM(CASE WHEN has_registry AND is_invalid AND NOT is_usable THEN 1 ELSE 0 END),
+                   SUM(CASE WHEN NOT has_registry THEN 1 ELSE 0 END),
+                   SUM(CASE WHEN is_usable THEN 1 ELSE 0 END)
+            FROM classified
+            """
+        ).fetchone()
         df = pd.read_sql_query(
             f"""
             SELECT p.code, p.rate_date, p.rating, p.total_score,
                    p.value_score, p.momentum_score, p.quality_score,
                    p.{col} AS forward_return
             FROM rating_performance p
-            JOIN rating_run r ON r.as_of_date = p.rate_date
             WHERE p.{col} IS NOT NULL
-              AND r.data_quality != 'invalid_stale_price'
+              AND EXISTS (
+                  SELECT 1 FROM rating_run r
+                  WHERE r.as_of_date = p.rate_date
+                    AND r.data_quality != 'invalid_stale_price'
+              )
             """,
             conn,
         )
-    df.attrs["excluded_dates"] = excluded_dates
-    df.attrs["usable_dates"] = df["rate_date"].nunique() if not df.empty else 0
+    df.attrs["invalid_dates"] = quality_counts[0] or 0
+    df.attrs["unregistered_dates"] = quality_counts[1] or 0
+    df.attrs["usable_dates"] = quality_counts[2] or 0
     if df.empty or len(df) < min_samples:
         empty = pd.DataFrame()
         empty.attrs = df.attrs
@@ -98,7 +117,9 @@ def build_report(df: pd.DataFrame, grade_stats: pd.DataFrame,
         f"**分析区间**：{date_range}（共 {n_dates} 个评级日）  ",
         f"**前瞻收益窗口**：{horizon} 个交易日  ",
         f"**样本量**：{len(df):,} 条评级记录  ",
-        f"**已排除无效评级日**：{df.attrs.get('excluded_dates', 0)} 个  ",
+        f"**因过期价格无效而排除的评级日**：{df.attrs.get('invalid_dates', 0)} 个  ",
+        f"**因缺少质量登记而排除的评级日**：{df.attrs.get('unregistered_dates', 0)} 个  ",
+        f"**实际进入分析的评级日**：{df.attrs.get('usable_dates', 0)} 个  ",
         f"**市场同期平均收益**：{market_avg}%  ",
         "",
         "---",
@@ -200,8 +221,8 @@ def main() -> None:
 
     df = load_performance(args.horizon, args.min_samples)
     if df.empty:
-        if df.attrs.get("usable_dates") == 0 and df.attrs.get("excluded_dates", 0):
-            print("可用评级日 0 个，全部历史评级已因过期价格作废，等待 P0-02 后产生的新评级")
+        if df.attrs.get("usable_dates") == 0:
+            print("可用评级日 0 个；请先补齐质量登记或等待新的合格评级")
             return
         print(f"⚠️  有效样本不足（需要 {args.min_samples} 条 {args.horizon} 日收益记录）")
         print(f"请在评级日期 +{args.horizon} 个交易日后再运行，或先运行 rating_backtest.py 补充数据。")
