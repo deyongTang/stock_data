@@ -18,6 +18,7 @@
 - [P0-01：版本保护与数据库迁移框架](plans/tasks/P0-01-engineering-guardrails.md)
 - [REF-001：建立Python包结构、文档目录与兼容入口](plans/tasks/REF-001-package-and-doc-layout.md)
 - [P0-02：评级日期对齐与行情覆盖率门槛](plans/tasks/P0-02-as-of-date-and-coverage.md)
+- [P0-02a：数据回填与 DDL 分离，补齐质量登记](plans/tasks/P0-02a-backfill-and-registry.md)
 - [数据库备份与迁移操作手册](operations/database-backup-and-migrations.md)
 - [使用指南](operations/user-guide.md)
 - [模型选型建议](governance/model-selection.md)

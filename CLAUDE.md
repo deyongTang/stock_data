@@ -15,6 +15,8 @@ A SQLite + akshare based A股 (China A-share) data pipeline for quantitative sto
 
 ## Commands
 
+迁移只负责结构；历史数据回填必须使用独立、幂等的命令，不能写入迁移 SQL。定时数据任务只负责抓取、验证与刷新本地日历，不触发评级或付费模型。
+
 ```bash
 pip install -r requirements.txt
 
