@@ -64,6 +64,11 @@ def fetch_daily_for_code(code: str, start_date: str, end_date: str):
             """,
             rows,
         )
+        conn.executemany("""
+            INSERT INTO daily_quote_lineage (code,trade_date,ohlcv_source,price_adjustment,ohlcv_fetched_at,derived_source,derived_status,derived_fetched_at,amount_turnover_source,amount_turnover_fetched_at)
+            VALUES (?,?,'东方财富历史 qfq','qfq',datetime('now','localtime'),'东方财富历史 qfq','native',datetime('now','localtime'),'东方财富历史 qfq',datetime('now','localtime'))
+            ON CONFLICT(code,trade_date) DO UPDATE SET ohlcv_source=excluded.ohlcv_source,price_adjustment=excluded.price_adjustment,ohlcv_fetched_at=excluded.ohlcv_fetched_at,derived_source=excluded.derived_source,derived_status=excluded.derived_status,derived_fetched_at=excluded.derived_fetched_at,amount_turnover_source=excluded.amount_turnover_source,amount_turnover_fetched_at=excluded.amount_turnover_fetched_at
+        """, [(code, str(r["日期"])) for _, r in df.iterrows()])
     return len(rows)
 
 

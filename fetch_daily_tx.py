@@ -38,7 +38,10 @@ def fetch_daily_tx_for_code(code: str, start_date: str, end_date: str):
     if symbol is None:
         return 0
 
-    df = ak.stock_zh_a_hist_tx(symbol=symbol, start_date=start_date, end_date=end_date, adjust="qfq")
+    # One request only: 400 calendar days reliably crosses normal holidays; a longer
+    # suspension degrades to explicit missing prior-close rather than another source.
+    context_start = (datetime.strptime(start_date, "%Y%m%d") - timedelta(days=400)).strftime("%Y%m%d")
+    df = ak.stock_zh_a_hist_tx(symbol=symbol, start_date=context_start, end_date=end_date, adjust="qfq")
     if df is None or df.empty:
         return 0
 
@@ -48,6 +51,7 @@ def fetch_daily_tx_for_code(code: str, start_date: str, end_date: str):
     df["pct_change"] = (df["change"] / df["prev_close"] * 100).round(2)
     df["amplitude"] = ((df["high"] - df["low"]) / df["prev_close"] * 100).round(2)
 
+    requested = df[(df["date"].astype(str) >= start_date[:4] + "-" + start_date[4:6] + "-" + start_date[6:]) & (df["date"].astype(str) <= end_date[:4] + "-" + end_date[4:6] + "-" + end_date[6:])]
     rows = [
         (
             code,
@@ -60,7 +64,7 @@ def fetch_daily_tx_for_code(code: str, start_date: str, end_date: str):
             r["change"] if pd_notna(r["change"]) else None,
             None,  # 换手率腾讯接口不提供
         )
-        for _, r in df.iterrows()
+        for _, r in requested.iterrows()
     ]
 
     with get_conn() as conn:
@@ -76,6 +80,16 @@ def fetch_daily_tx_for_code(code: str, start_date: str, end_date: str):
             """,
             rows,
         )
+        lineage = []
+        for _, r in requested.iterrows():
+            previous = df.loc[r.name - 1, "date"] if r.name > 0 else None
+            status = "derived_from_prior_close" if pd_notna(r["prev_close"]) else "missing_prior_close"
+            lineage.append((code, str(r["date"]), "腾讯历史 qfq", "qfq", "腾讯历史 qfq", str(previous) if pd_notna(previous) else None, status))
+        conn.executemany("""
+            INSERT INTO daily_quote_lineage (code,trade_date,ohlcv_source,price_adjustment,ohlcv_fetched_at,derived_source,previous_trade_date,derived_status,derived_fetched_at)
+            VALUES (?,? ,?, ?,datetime('now','localtime'), ?,?,?,datetime('now','localtime'))
+            ON CONFLICT(code,trade_date) DO UPDATE SET ohlcv_source=excluded.ohlcv_source,price_adjustment=excluded.price_adjustment,ohlcv_fetched_at=excluded.ohlcv_fetched_at,derived_source=excluded.derived_source,previous_trade_date=excluded.previous_trade_date,derived_status=excluded.derived_status,derived_fetched_at=excluded.derived_fetched_at
+        """, lineage)
     return len(rows)
 
 

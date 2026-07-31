@@ -133,4 +133,4 @@ class RatingTimeAlignmentTests(unittest.TestCase):
             ).fetchall()
             ledger = conn.execute("SELECT version FROM schema_migrations").fetchall()
         self.assertEqual(rows, [])
-        self.assertEqual(ledger, [(1,)])
+        self.assertEqual(ledger, [(1,), (2,)])

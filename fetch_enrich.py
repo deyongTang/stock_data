@@ -137,23 +137,20 @@ def enrich_basic_and_quote(codes):
                     float_market_cap = None
                 cur = conn.execute(
                     """
-                    INSERT INTO daily_quote
-                        (code, trade_date, open, close, high, low, volume, amount,
-                         amplitude, pct_change, change, turnover)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(code, trade_date) DO UPDATE SET
-                        open=excluded.open, close=excluded.close, high=excluded.high,
-                        low=excluded.low, volume=excluded.volume, amount=excluded.amount,
-                        amplitude=excluded.amplitude, pct_change=excluded.pct_change,
-                        change=excluded.change, turnover=excluded.turnover
+                    UPDATE daily_quote SET amount=?, turnover=?
+                    WHERE code=? AND trade_date=?
                     """,
                     (
-                        code, trade_date, v["open"], v["price"], v["high"], v["low"],
-                        v["volume"], v["amount_wan"] * 1e4 if v["amount_wan"] else None,
-                        v["amplitude"], v["pct_change"], v["change"], v["turnover_pct"],
+                        v["amount_wan"] * 1e4 if v["amount_wan"] else None, v["turnover_pct"], code, trade_date,
                     ),
                 )
                 n_quote += cur.rowcount
+                if cur.rowcount:
+                    conn.execute("""
+                        INSERT INTO daily_quote_lineage (code,trade_date,amount_turnover_source,amount_turnover_fetched_at)
+                        VALUES (?,?,'腾讯 qt.gtimg.cn',datetime('now','localtime'))
+                        ON CONFLICT(code,trade_date) DO UPDATE SET amount_turnover_source=excluded.amount_turnover_source,amount_turnover_fetched_at=excluded.amount_turnover_fetched_at
+                    """, (code, trade_date))
                 cur = conn.execute(
                     """
                     INSERT INTO market_snapshot

@@ -68,3 +68,9 @@ class MigrationRunnerTests(unittest.TestCase):
         self.assertEqual(sql.upper().count("CREATE TABLE IF NOT EXISTS"), 3)
         self.assertNotIn("INSERT", sql.upper())
         self.assertNotIn("UPDATE", sql.upper())
+
+    def test_project_0002_contains_only_lineage_ddl(self):
+        sql = (Path(__file__).resolve().parents[2] / "migrations" / "0002_add_daily_quote_lineage.sql").read_text(encoding="utf-8")
+        self.assertEqual(sql.upper().count("CREATE TABLE IF NOT EXISTS"), 1)
+        self.assertIn("DAILY_QUOTE_LINEAGE", sql.upper())
+        self.assertNotIn("INSERT", sql.upper())
