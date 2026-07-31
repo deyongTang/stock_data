@@ -1,4 +1,5 @@
 import contextlib
+import io
 import sqlite3
 import sys
 import tempfile
@@ -47,7 +48,7 @@ class DailyUpdateAndReportTests(unittest.TestCase):
         run_daily.assert_called_once_with(["000001"], "20260101", "20260101")
         calendar_refresh.assert_called_once()
 
-    def test_report_counts_invalid_unregistered_and_usable_dates_separately(self):
+    def test_report_counts_invalid_unregistered_quality_and_analysis_dates_separately(self):
         with sqlite3.connect(self.db) as conn:
             conn.executemany(
                 "INSERT INTO stock_rating (code, rate_date, rating) VALUES (?, ?, 'A')",
@@ -66,8 +67,32 @@ class DailyUpdateAndReportTests(unittest.TestCase):
             df = reports.load_performance(20, 1)
         self.assertEqual(df.attrs["invalid_dates"], 1)
         self.assertEqual(df.attrs["unregistered_dates"], 1)
-        self.assertEqual(df.attrs["usable_dates"], 1)
+        self.assertEqual(df.attrs["quality_usable_dates"], 1)
+        self.assertEqual(df.attrs["analysis_dates"], 1)
         self.assertEqual(list(df["rate_date"]), ["2026-01-03"])
         report = reports.build_report(df, reports.compute_grade_stats(df, 1), {}, 20)
         self.assertIn("因过期价格无效而排除的评级日**：1", report)
         self.assertIn("因缺少质量登记而排除的评级日**：1", report)
+
+    def test_main_prints_quality_summary_before_empty_sample_message(self):
+        dates = [f"2026-01-{day:02d}" for day in range(1, 9)]
+        with sqlite3.connect(self.db) as conn:
+            conn.executemany(
+                "INSERT INTO stock_rating (code, rate_date, rating) VALUES ('000001', ?, 'A')",
+                [(day,) for day in dates],
+            )
+            conn.executemany(
+                "INSERT INTO rating_run (as_of_date, model_version, data_quality, rated_count) VALUES (?, ?, ?, 1)",
+                [(day, "legacy-unknown", "invalid_stale_price") for day in dates[:6]]
+                + [(day, "rule3f-v1", "verified") for day in dates[6:]],
+            )
+        output = io.StringIO()
+        with mock.patch.object(reports, "get_conn", lambda: db_context(self.db)), \
+             mock.patch.object(sys, "argv", ["strategy_review.py"]), \
+             mock.patch("sys.stdout", output):
+            reports.main()
+        text = output.getvalue()
+        self.assertIn("过期价格无效评级日 6 个", text)
+        self.assertIn("缺少质量登记评级日 0 个", text)
+        self.assertIn("质量登记可用评级日 2 个", text)
+        self.assertIn("实际具有成熟收益并进入分析的评级日 0 个", text)
