@@ -1,0 +1,73 @@
+import contextlib
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
+
+import daily_update
+from astock.evaluation import reports
+
+
+@contextlib.contextmanager
+def db_context(path):
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class DailyUpdateAndReportTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.db = Path(self.temp.name) / "test.db"
+        with sqlite3.connect(self.db) as conn:
+            conn.executescript((ROOT / "schema.sql").read_text(encoding="utf-8"))
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_daily_update_refreshes_calendar_without_rating(self):
+        calendar_refresh = mock.Mock()
+        with mock.patch.object(daily_update, "init_db"), \
+             mock.patch.object(daily_update, "get_all_codes", return_value=["000001"]), \
+             mock.patch.object(daily_update, "run_daily") as run_daily, \
+             mock.patch.object(daily_update.engine, "refresh_market_calendar", calendar_refresh), \
+             mock.patch.object(daily_update, "get_conn", lambda: db_context(self.db)), \
+             mock.patch.object(sys, "argv", ["daily_update.py", "--date", "20260101"]):
+            daily_update.main()
+        run_daily.assert_called_once_with(["000001"], "20260101", "20260101")
+        calendar_refresh.assert_called_once()
+
+    def test_report_counts_invalid_unregistered_and_usable_dates_separately(self):
+        with sqlite3.connect(self.db) as conn:
+            conn.executemany(
+                "INSERT INTO stock_rating (code, rate_date, rating) VALUES (?, ?, 'A')",
+                [("000001", "2026-01-01"), ("000002", "2026-01-02"), ("000003", "2026-01-03")],
+            )
+            conn.executemany(
+                "INSERT INTO rating_performance (code, rate_date, rating, total_score, return_20d) VALUES (?, ?, 'A', 90, 1)",
+                [("000001", "2026-01-01"), ("000002", "2026-01-02"), ("000003", "2026-01-03")],
+            )
+            conn.executemany(
+                "INSERT INTO rating_run (as_of_date, model_version, data_quality, rated_count) VALUES (?, ?, ?, 1)",
+                [("2026-01-01", "legacy-unknown", "invalid_stale_price"),
+                 ("2026-01-03", "rule3f-v1", "verified")],
+            )
+        with mock.patch.object(reports, "get_conn", lambda: db_context(self.db)):
+            df = reports.load_performance(20, 1)
+        self.assertEqual(df.attrs["invalid_dates"], 1)
+        self.assertEqual(df.attrs["unregistered_dates"], 1)
+        self.assertEqual(df.attrs["usable_dates"], 1)
+        self.assertEqual(list(df["rate_date"]), ["2026-01-03"])
+        report = reports.build_report(df, reports.compute_grade_stats(df, 1), {}, 20)
+        self.assertIn("因过期价格无效而排除的评级日**：1", report)
+        self.assertIn("因缺少质量登记而排除的评级日**：1", report)

@@ -19,6 +19,8 @@ from datetime import datetime
 from db import init_db
 from fetch_daily import get_all_codes
 from fetch_daily_tx import run as run_daily
+from astock.db.connection import get_conn
+from astock.rating import engine
 
 
 def main():
@@ -39,6 +41,10 @@ def main():
 
     print(f"共 {len(codes)} 只股票")
     run_daily(codes, date, date)
+
+    print("\n=== 第3步：刷新本地行情完整度日历 ===")
+    with get_conn() as conn:
+        engine.refresh_market_calendar(conn)
 
     print("\n每日更新完成。想更新评级请另外运行 python rate_stocks.py")
 
