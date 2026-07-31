@@ -118,7 +118,7 @@ class RatingTimeAlignmentTests(unittest.TestCase):
         self.assertEqual(before, after)
         self.assertEqual(log, ("rating_gate", "failed"))
 
-    def test_historical_backfill_is_idempotent(self):
+    def test_migration_has_no_historical_backfill_side_effect(self):
         from migrations.runner import apply
 
         with sqlite3.connect(self.db_path) as conn:
@@ -131,4 +131,6 @@ class RatingTimeAlignmentTests(unittest.TestCase):
             rows = conn.execute(
                 "SELECT model_version, data_quality, rated_count FROM rating_run WHERE as_of_date='2026-01-21'"
             ).fetchall()
-        self.assertEqual(rows, [("legacy-unknown", "legacy_unverified", 1)])
+            ledger = conn.execute("SELECT version FROM schema_migrations").fetchall()
+        self.assertEqual(rows, [])
+        self.assertEqual(ledger, [(1,)])

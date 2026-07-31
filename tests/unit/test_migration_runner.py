@@ -62,3 +62,9 @@ class MigrationRunnerTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(self.db.read_bytes()).hexdigest(), before)
         with sqlite3.connect(self.db) as conn:
             self.assertIsNone(conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'schema_migrations'").fetchone())
+
+    def test_project_0001_contains_only_create_table_statements(self):
+        sql = (Path(__file__).resolve().parents[2] / "migrations" / "0001_add_rating_date_quality_tables.sql").read_text(encoding="utf-8")
+        self.assertEqual(sql.upper().count("CREATE TABLE IF NOT EXISTS"), 3)
+        self.assertNotIn("INSERT", sql.upper())
+        self.assertNotIn("UPDATE", sql.upper())
