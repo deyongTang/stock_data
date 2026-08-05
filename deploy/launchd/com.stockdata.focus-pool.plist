@@ -6,7 +6,7 @@
   <string>com.stockdata.focus-pool</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/usr/bin/python3</string>
+    <string>/Users/deyong/miniconda3/bin/python3</string>
     <string>-B</string>
     <string>focus_pool.py</string>
   </array>
