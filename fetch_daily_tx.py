@@ -35,13 +35,112 @@ def _tx_symbol(code: str) -> str:
     return None  # 北交所等腾讯接口不支持，返回None让调用方跳过
 
 
+class TencentQuoteStructureError(RuntimeError):
+    """腾讯日线响应结构异常。
+
+    2026-08-03 实测：param 日期必须是虚线 YYYY-MM-DD；紧凑 YYYYMMDD 会让响应的
+    ``data`` 变成空 list，旧代码 ``.get(symbol)`` 因此崩溃。本异常让调用方（fetch_daily_tx
+    的 run → hot_pool_daily）把结构异常记为 daily_quote_tx/failed，**绝不**把
+    "结构异常/空响应" 误判为 "非交易日 / 0 行"。
+    """
+
+
+def _to_dashed(value: str) -> str:
+    """YYYYMMDD → YYYY-MM-DD；已是虚线格式则原样返回。"""
+    value = value.strip()
+    if "-" in value:
+        return value
+    if len(value) != 8 or not value.isdigit():
+        raise TencentQuoteStructureError(f"腾讯响应结构异常：param 日期格式非法 {value!r}")
+    return f"{value[:4]}-{value[4:6]}-{value[6:]}"
+
+
+def _is_day_row(value) -> bool:
+    """判断一条日线行：列表/元组、至少 6 字段、首字段为合法日期。"""
+    if not isinstance(value, (list, tuple)) or len(value) < 6:
+        return False
+    try:
+        datetime.strptime(str(value[0]).strip(), "%Y-%m-%d")
+        return True
+    except ValueError:
+        return False
+
+
+def _extract_qfq_rows(data, symbol):
+    """从响应 data 中解析目标 symbol 的日线行数组；结构异常 fail-closed。
+
+    兼容两种结构：
+    - dict（当前真实结构，虚线日期）：data[symbol]['qfqday'|'day'|'hfqday']
+    - list（紧凑日期/未来变化）：若是扁平日线行数组则直接采用；若是
+      [{'symbol': {'qfqday': [...]}}] 包装则取出；否则视为异常。
+    """
+    if isinstance(data, dict):
+        sym = data.get(symbol)
+        if not isinstance(sym, dict):
+            raise TencentQuoteStructureError(
+                f"腾讯响应结构异常：data 缺少目标 symbol {symbol!r}（data 键: {list(data.keys())}）"
+            )
+        for key in ("qfqday", "day", "hfqday"):
+            arr = sym.get(key)
+            if isinstance(arr, list):
+                return arr
+        raise TencentQuoteStructureError(
+            f"腾讯响应结构异常：symbol {symbol!r} 下缺少 day/qfqday/hfqday 数组"
+        )
+    if isinstance(data, list):
+        if data and all(_is_day_row(row) for row in data):
+            return data  # data 本身就是日线行数组
+        for item in data:
+            if isinstance(item, dict) and isinstance(item.get(symbol), dict):
+                for key in ("qfqday", "day", "hfqday"):
+                    arr = item[symbol].get(key)
+                    if isinstance(arr, list):
+                        return arr
+        raise TencentQuoteStructureError(
+            f"腾讯响应结构异常：data 为 list 且不含 {symbol!r} 的日线数组"
+        )
+    raise TencentQuoteStructureError(f"腾讯响应结构异常：data 类型未知 {type(data).__name__}")
+
+
+def _validate_rows(rows, symbol):
+    """严格校验日线行：数组非空、每行至少 6 个字段、首字段为合法日期。"""
+    if not rows:
+        raise TencentQuoteStructureError(f"腾讯响应结构异常：{symbol} 日线数组为空")
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or len(row) < 6:
+            size = len(row) if isinstance(row, (list, tuple)) else type(row).__name__
+            raise TencentQuoteStructureError(f"腾讯响应结构异常：日线行字段数不足（{size} < 6）")
+        date_text = str(row[0]).strip()
+        try:
+            datetime.strptime(date_text, "%Y-%m-%d")
+        except ValueError:
+            raise TencentQuoteStructureError(
+                f"腾讯响应结构异常：日线行日期非法 {date_text!r}"
+            ) from None
+
+
 def _fetch_qfq_history(symbol: str, start_date: str, end_date: str):
-    """Tencent fqkline endpoint: one HTTP request, unlike akshare's year loop."""
-    url = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get"
-    response = requests.get(url, params={"param": f"{symbol},day,{start_date},{end_date},640,qfq"}, timeout=15)
+    """Tencent fqkline endpoint: one HTTP request, unlike akshare's year loop.
+
+    2026-08-03 实测根因：param 日期必须是虚线 YYYY-MM-DD；紧凑 YYYYMMDD 会让 data
+    变为空 list。本适配器把日期转成虚线格式（单请求跨年份不变），并同时兼容 dict 与
+    list 结构；对空响应 / 类型未知 / 缺 symbol / 字段异常一律抛出
+    TencentQuoteStructureError（消息含"腾讯响应结构异常"），绝不静默返回空行情。
+
+    2026-08-05 实测：newfqkline/get 在任何起止窗口下都稳定返回最近 640 个交易日
+    且包含当天；fqkline/get 对部分窗口会滞后一天（例如 2026-01-01..2027-12-31
+    只返回到 2026-08-04）。这里改用 newfqkline/get，仍然单次请求。
+    """
+    url = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
+    param = f"{symbol},day,{_to_dashed(start_date)},{_to_dashed(end_date)},640,qfq"
+    response = requests.get(url, params={"param": param}, timeout=15)
     response.raise_for_status()
-    values = response.json().get("data", {}).get(symbol, {}).get("qfqday", [])
-    df = pd.DataFrame(values, columns=["date", "open", "close", "high", "low", "amount"])
+    payload = response.json()
+    if not isinstance(payload, dict):
+        raise TencentQuoteStructureError(f"腾讯响应结构异常：顶层类型 {type(payload).__name__}")
+    rows = _extract_qfq_rows(payload.get("data"), symbol)
+    _validate_rows(rows, symbol)
+    df = pd.DataFrame([row[:6] for row in rows], columns=["date", "open", "close", "high", "low", "amount"])
     for column in ("open", "close", "high", "low", "amount"):
         df[column] = pd.to_numeric(df[column], errors="coerce")
     return df
