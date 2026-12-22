@@ -69,7 +69,7 @@ flowchart TD
 ```mermaid
 sequenceDiagram
     autonumber
-    participant Launchd as macOS launchd (19:00)
+    participant Launchd as macOS launchd (19时)
     participant CLI as fuyao_prod_sync.py
     participant API as 同花顺扶摇 API
     participant DB as var/fuyao_prod.db
@@ -81,14 +81,14 @@ sequenceDiagram
     CLI->>API: 2. 拉取 400日统一 forward 前复权日线 (个股 + 宽基 + 行业指数)
     CLI->>API: 3. 拉取 5维估值快照 + 除息分红 + 近8期三大财报与指标
     CLI->>API: 4. 拉取官方公告与结构化解读 + 情绪/异动/热榜/龙虎榜 + 资讯
-    Note over CLI,API: rate_limited 自动退避重试; daily_limited 立即停止; null 严禁补零
+    Note over CLI,API: rate_limited 自动退避重试 ｜ daily_limited 立即停止 ｜ null 严禁补零
     CLI->>DB: 写入 14 张纯扶摇生产表 (成交量统一换算为手)
 
     CLI->>Gate: 执行强校验门禁
     Note over Gate: 校验最新交易日对齐 / 前复权连续性 / 估值与财报非空 / 基准完整
 
     alt 门禁通过 (gate=PASS)
-        Gate->>FS: 写入临时文件并原子替换 stock_analysis_report_YYYYMMDD.md & .json
+        Gate->>FS: 写入临时文件并原子替换 stock_analysis_report_YYYYMMDD.md 与 .json
         Gate->>DB: 记录 fuyao_sync_run 审计日志 (含 SHA-256 与实际文件名)
     else 门禁失败 (gate=FAIL)
         Gate->>DB: 记录失败原因至 fuyao_sync_run
@@ -232,7 +232,7 @@ flowchart LR
     DECIDE{"是否跑赢基准且回撤可控?"}
     LEDGER --> DECIDE
     DECIDE -->|"是"| SCALE["保留胜出路线, 评估放大或商业化门槛"]
-    DECIDE -->|"否"| DEBUG["四步归因排查: 1.数据盲区 -> 2.换强模型 -> 3.资产匹配度 -> 4.进出节奏"]
+    DECIDE -->|"否"| DEBUG["四步归因排查: 1.数据盲区 → 2.换强模型 → 3.资产匹配度 → 4.进出节奏"]
     DEBUG -->|"仍不达标"| STOP["理性止损: 定位为纯排雷与投研效率工具"]
 ```
 
@@ -266,5 +266,5 @@ flowchart TB
     end
 
     Active --> Runtime
-    Active -. "完全物理隔离, 严禁混用" .- Archived
+    Active -.-|"完全物理隔离, 严禁混用"| Archived
 ```
