@@ -13,7 +13,7 @@ from pathlib import Path
 
 from fetch_enrich import DEFAULT_POOL
 
-DB_PATH = Path(__file__).with_name("a_stock.db")
+DB_PATH = Path(__file__).resolve().parents[1] / "a_stock.db"
 
 
 def _esc(value) -> str:

@@ -12,6 +12,6 @@ from pathlib import Path
 
 
 def enable_src_package() -> None:
-    src = Path(__file__).resolve().parent / "src"
+    src = Path(__file__).resolve().parents[1] / "src"
     if str(src) not in sys.path:
         sys.path.insert(0, str(src))

@@ -277,7 +277,7 @@ class LlmEvidencePacketTests(unittest.TestCase):
             pool.write_text(json.dumps({"codes": codes}), encoding="utf-8")
             out = self.root / f"out{size}"
             result = subprocess.run(
-                [sys.executable, "build_llm_evidence_packets.py",
+                [sys.executable, "legacy/build_llm_evidence_packets.py",
                  "--db", str(db), "--as-of", AS_OF, "--output", str(out), "--pool", str(pool)],
                 cwd=ROOT, env=env, text=True, capture_output=True, check=False,
             )
@@ -311,7 +311,7 @@ class LlmEvidencePacketTests(unittest.TestCase):
             pool = self.root / f"pool{size}.json"
             pool.write_text(json.dumps({"codes": pool_codes}), encoding="utf-8")
             result = subprocess.run(
-                [sys.executable, "import_llm_ratings.py",
+                [sys.executable, "legacy/import_llm_ratings.py",
                  "--db", str(db), "--input", str(input_path), "--pool", str(pool)],
                 cwd=ROOT, env=env, text=True, capture_output=True, check=False,
             )
@@ -335,7 +335,7 @@ class LlmEvidencePacketTests(unittest.TestCase):
 
         build = subprocess.run(
             [
-                sys.executable, "build_llm_evidence_packets.py",
+                sys.executable, "legacy/build_llm_evidence_packets.py",
                 "--db", str(db), "--as-of", AS_OF, "--output", str(output),
                 "--pool", str(pool), "--allow-partial-scope",
             ],
@@ -370,7 +370,7 @@ class LlmEvidencePacketTests(unittest.TestCase):
 
         imported = subprocess.run(
             [
-                sys.executable, "import_llm_ratings.py",
+                sys.executable, "legacy/import_llm_ratings.py",
                 "--db", str(db), "--input", str(input_path),
                 "--pool", str(pool), "--allow-partial-scope",
             ],

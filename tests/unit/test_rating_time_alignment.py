@@ -122,7 +122,7 @@ class RatingTimeAlignmentTests(unittest.TestCase):
         })
         before = sqlite3.connect(self.db_path).execute("SELECT COUNT(*) FROM stock_rating").fetchone()[0]
         result = subprocess.run(
-            [sys.executable, "rate_stocks.py", "--as-of", "2026-01-21"],
+            [sys.executable, "legacy/rate_stocks.py", "--as-of", "2026-01-21"],
             cwd=ROOT, env=env, text=True, capture_output=True, check=False,
         )
         after_conn = sqlite3.connect(self.db_path)

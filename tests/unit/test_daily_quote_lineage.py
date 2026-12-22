@@ -12,6 +12,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[2]
 import sys
 sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "legacy"))
 import audit_daily_quote_lineage
 import fetch_daily
 import fetch_daily_tx

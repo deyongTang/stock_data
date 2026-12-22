@@ -86,18 +86,18 @@ class RatingBackfillTests(unittest.TestCase):
     def test_cli_dry_run_is_read_only_and_rejects_unsafe_paths(self):
         before = self.db.read_bytes()
         dry_run = subprocess.run(
-            [sys.executable, "backfill_rating_registry.py", "--db", str(self.db)],
+            [sys.executable, "legacy/backfill_rating_registry.py", "--db", str(self.db)],
             cwd=ROOT, text=True, capture_output=True, check=False,
         )
         self.assertEqual(dry_run.returncode, 0, dry_run.stderr)
         self.assertIn("dry-run before", dry_run.stdout)
         self.assertEqual(self.db.read_bytes(), before)
         relative = subprocess.run(
-            [sys.executable, "backfill_rating_registry.py", "--db", "fixture.db"],
+            [sys.executable, "legacy/backfill_rating_registry.py", "--db", "fixture.db"],
             cwd=ROOT, text=True, capture_output=True, check=False,
         )
         missing = subprocess.run(
-            [sys.executable, "backfill_rating_registry.py", "--db", "/tmp/no-such-rating-db.sqlite"],
+            [sys.executable, "legacy/backfill_rating_registry.py", "--db", "/tmp/no-such-rating-db.sqlite"],
             cwd=ROOT, text=True, capture_output=True, check=False,
         )
         self.assertNotEqual(relative.returncode, 0)

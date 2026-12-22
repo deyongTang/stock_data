@@ -20,9 +20,9 @@ import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from _compat import enable_src_package
-
-enable_src_package()
+_SRC_DIR = Path(__file__).resolve().parent / "src"
+if str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
 
 from astock.sources.fuyao import (
     FuyaoAuthError,

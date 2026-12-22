@@ -25,18 +25,19 @@ Claude会自动调用下面这几个工具函数取数据。
 """
 
 import re
+import sys
+from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 
-from _compat import enable_src_package
+_SRC_DIR = Path(__file__).resolve().parent / "src"
+if str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
 
-enable_src_package()
-
-from db import get_conn
-from rating import compute_ratings
-from rate_stocks import save_ratings
-from pathlib import Path
 from astock.config import schema_path
+from astock.db.connection import get_conn
+from astock.rating.engine import compute_ratings
+from astock.rating.persistence import save_ratings
 from astock.sources.fuyao import export_gemini_brief
 from astock.sources.fuyao_prod import default_prod_db_path
 

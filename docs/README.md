@@ -16,6 +16,8 @@
 
 ### 当前生产主线（2026-12 同花顺扶摇单一权威源）
 
+- [系统核心架构与设计图（5张 Mermaid 图）](architecture/system-design.md)
+- [仓库目录说明（2026-12 整理基线）](architecture/repository-layout.md)
 - [2026-12-22 战略讨论纪要、核心共识与双线对照实验规划](plans/llm-advisor-roadmap-2026-12.md)
 - [ADR-0006：同花顺扶摇单一权威源、物理隔离生产库与自包含投研底稿](decisions/ADR-0006-fuyao-single-source-and-llm-dossier.md)
 - [同花顺扶摇生产级数据管线运行与验收手册](operations/fuyao-production-pipeline.md)

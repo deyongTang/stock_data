@@ -17,7 +17,7 @@ from fetch_enrich import enrich_basic_and_quote, fetch_boards, fetch_capital_flo
 from fetch_financial import run as run_financial
 from fetch_news import run as run_news
 
-POOL_PATH = Path(__file__).resolve().parent / "config" / "focus_pool.json"
+POOL_PATH = Path(__file__).resolve().parents[1] / "config" / "focus_pool.json"
 
 
 def load_codes(path: Path = POOL_PATH) -> list[str]:

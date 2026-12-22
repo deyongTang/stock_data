@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "legacy"))
 sys.path.insert(0, str(ROOT / "src"))
 
 import fetch_daily_tx

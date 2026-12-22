@@ -43,7 +43,7 @@ def load_hot_pool(path: Path | None = None) -> list[str]:
     不再各自复制列表。fail-closed：重复代码、非法代码显式报错，绝不静默去重，
     防止"以为维护 25 只、实际被去重成更少"的运营风险。
     """
-    path = path or Path(__file__).resolve().parent / "config" / "hot_pool.json"
+    path = path or Path(__file__).resolve().parents[1] / "config" / "hot_pool.json"
     data = json.loads(path.read_text(encoding="utf-8"))
     codes = data.get("codes")
     if not isinstance(codes, list) or not codes:

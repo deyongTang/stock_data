@@ -132,7 +132,7 @@ with get_conn() as conn:
                 "assert db.get_conn is get_conn; assert rating.compute_ratings is compute_ratings; "
                 "assert callable(rating_backtest.compute_performance); assert callable(strategy_review.main)",
             ],
-            cwd=ROOT, env=clean_env(PYTHONDONTWRITEBYTECODE="1"),
+            cwd=ROOT / "legacy", env=clean_env(PYTHONDONTWRITEBYTECODE="1"),
             text=True, capture_output=True, check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)

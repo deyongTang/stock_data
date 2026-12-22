@@ -7,24 +7,69 @@
 
 ---
 
-## 一、2026-12-22 架构现状与双线对照规划
+## 一、核心架构总览
 
-- **生产主线（实验组 A · 个股线 · 已落地验收）**：
-  - 单一权威源：同花顺扶摇官方 API，物理隔离 `var/fuyao_prod.db`（14 张表），彻底剥离历史免费爬虫库 `a_stock.db`；
-  - 覆盖维度：400 日统一前复权日线、宽基与同花顺行业基准、5 维估值快照、近 12 个月除息分红与隐含股息率、近 6 期三大财报质量指标（含净现比、资本开支、货币资金、应收账款、负债率）、官方公告与结构化解读、涨停市场情绪、热股排名、龙虎榜、当日异动及高相关个股资讯；
-  - 交付物：`reports/prod/stock_analysis_report_YYYYMMDD.md` / `.json`（`199/199` 单元测试全绿）；
-  - 强模型通用提示词：[prompts/stock_analysis_prompt.md](prompts/stock_analysis_prompt.md)（遵循「锁死底线，放开大脑」原则）。
-- **规划中的实验组 B（ETF 中长线配置线）**：
-  - 基于扶摇原生 `/api/fund/*` 接口，面向 7–8 只攻守兼备核心 ETF（宽基、红利、成长、跨境、黄金、国债）按周频产出中长线配置底稿，与个股线及静态基准构成双线科学对照实验。
+```mermaid
+flowchart LR
+    API["同花顺扶摇 API (单一权威源)"] --> SYNC["fuyao_prod_sync.py (确定性 Python)"]
+    SYNC --> DB[("var/fuyao_prod.db (14张纯扶摇表)")]
+    DB --> GATE{"Fail-Closed 质量门禁"}
+    GATE -->|"PASS (原子发布)"| REPORT["stock_analysis_report_YYYYMMDD.md / .json"]
+    GATE -->|"FAIL (熔断)"| KEEP["拒绝发布, 保留既有报告"]
+    REPORT --> CLOUD["云盘同步 (Google Drive / OneDrive)"]
+    PROMPT["prompts/stock_analysis_prompt.md"] --> LLM["强模型 (Gemini / GPT / Claude)"]
+    CLOUD --> LLM
+    WEB["联网补充 (宏观 / 行业现货 / 海外映射)"] --> LLM
+    LLM --> USER["决策参考与客观成绩单复盘"]
+```
 
-完整决策记录与 2026-12-22 讨论结论请见：
-- [2026-12-22 战略讨论纪要、核心共识与双线对照实验规划](docs/plans/llm-advisor-roadmap-2026-12.md)
-- [ADR-0006：同花顺扶摇单一权威源、物理隔离生产库与自包含投研底稿](docs/decisions/ADR-0006-fuyao-single-source-and-llm-dossier.md)
-- [同花顺扶摇生产级数据管线运行与验收手册](docs/operations/fuyao-production-pipeline.md)
+完整 5 张核心设计图（系统闭环、每日门禁时序、14 张生产表 ER 图、个股 vs ETF 双线对照实验架构、新旧代码隔离边界）见：**[系统核心架构与设计图](docs/architecture/system-design.md)**。
 
 ---
 
-## 二、快速开始（生产主线）
+## 二、清晰目录结构
+
+仓库已完成根目录收口，所有 2026-12 前的早期免费爬虫与旧 Codex 评级脚本已归档至 `legacy/`，根目录仅保留当前生产主线入口：
+
+```text
+stock_data/
+├── README.md                              # 项目总览与快速入口
+├── .env.example                           # 同花顺扶摇 API Key 配置模板
+├── fuyao_prod_sync.py                     # 【核心入口】生产库同步 + 门禁校验 + 报告原子发布
+├── fetch_fuyao.py                         # 【调试工具】扶摇 API 连通性检查与单点拉取
+├── mcp_server.py                          # 【可选副入口】本地只读 MCP 服务
+├── schema_fuyao.sql                       # 【生产库表】14 张纯扶摇隔离表结构
+├── config/
+│   └── watch_pool.json                    # 生产监控标的池与宽基基准清单
+├── prompts/
+│   └── stock_analysis_prompt.md           # 跨模型精简提示词 (锁死底线, 放开大脑)
+├── deploy/launchd/
+│   ├── com.stockdata.fuyao-daily.plist    # macOS launchd 每日盘后定时调度模板
+│   └── run_fuyao_daily.zsh                # 带防重入文件锁的执行包装脚本
+├── src/astock/sources/
+│   ├── fuyao.py                           # 扶摇官方 API 基础客户端
+│   └── fuyao_prod.py                      # 生产同步、强校验门禁与报告渲染核心逻辑
+├── tests/                                 # 全量自动化测试 (199/199 PASS)
+├── docs/                                  # 架构设计图、ADR、战略规划与运行手册
+└── legacy/                                # 历史归档 (2026-12前免费多源爬虫与旧评级脚本)
+```
+
+详细目录职责见 [仓库目录说明](docs/architecture/repository-layout.md)。本地密钥（`.env`）、数据库（`*.db`、`var/`）、日志（`logs/`）与生成的每日报告（`reports/`）均被 `.gitignore` 严格隔离，不会提交至 Git。
+
+---
+
+## 三、核心文档索引
+
+- **架构与设计图**：[系统核心架构与设计图（5张 Mermaid 图）](docs/architecture/system-design.md)
+- **战略共识与双线实验**：[2026-12-22 战略讨论纪要、核心共识与双线对照实验规划](docs/plans/llm-advisor-roadmap-2026-12.md)
+- **架构决策记录**：[ADR-0006：同花顺扶摇单一权威源、物理隔离生产库与自包含投研底稿](docs/decisions/ADR-0006-fuyao-single-source-and-llm-dossier.md)
+- **运行与验收手册**：[同花顺扶摇生产级数据管线运行与验收手册](docs/operations/fuyao-production-pipeline.md)
+- **强模型提示词**：[prompts/stock_analysis_prompt.md](prompts/stock_analysis_prompt.md)
+- **全部历史文档**：[docs/README.md](docs/README.md)
+
+---
+
+## 四、快速开始（生产主线）
 
 ```bash
 # 1. 安装依赖
@@ -45,16 +90,3 @@ python3 fuyao_prod_sync.py --validate-only
 # 6. 运行全量单元测试
 python3 -m unittest discover -s tests -t . -q
 ```
-
----
-
-## 三、核心目录与归档边界
-
-- `config/watch_pool.json`：生产级个股监控池与宽基基准配置。
-- `schema_fuyao.sql`、`src/astock/sources/fuyao*.py`、`fuyao_prod_sync.py`：当前生产主线代码。
-- `prompts/stock_analysis_prompt.md`：面向 Gemini / ChatGPT / Claude 的精简强模型分析提示词。
-- `deploy/launchd/com.stockdata.fuyao-daily.plist`：macOS `launchd` 每日定时同步模板（待外部审查后启用）。
-- `docs/`：全部架构、决策（ADR）、计划、运维与复盘文档中心，索引见 [docs/README.md](docs/README.md)。
-- **历史模块说明**：仓库中保留的 `daily_update.py`、`focus_pool.py`、`hot_pool_daily.py`、`rate_stocks.py`、`schema.sql` 等文件属于早期免费多源爬虫与 Codex 评级阶段（对应只读归档库 `a_stock.db`），不再作为当前生产投喂源。
-
-本地数据库（`*.db`）、密钥（`.env`）、日志（`logs/`）与生成的每日报告（`reports/`）均已纳入 `.gitignore`，不会提交至 Git。
