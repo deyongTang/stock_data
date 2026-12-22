@@ -17,6 +17,7 @@ import pandas as pd
 
 from db import get_conn, log_fetch
 from fetch_daily import get_all_codes
+from astock.financial.observations import FACTOR_FIELDS, now_local, observe_financial_values
 
 
 def _financial_summary_values(code: str) -> dict:
@@ -72,6 +73,7 @@ def fetch_financial_for_code(code: str, start_year: str = None):
             r.get("销售毛利率(%)"),
         ))
 
+    observed_at = now_local()
     with get_conn() as conn:
         conn.executemany(
             """
@@ -84,6 +86,15 @@ def fetch_financial_for_code(code: str, start_year: str = None):
             """,
             rows,
         )
+        for row in rows:
+            observe_financial_values(
+                conn,
+                code=row[0],
+                report_date=row[1],
+                values=dict(zip(FACTOR_FIELDS, row[2:])),
+                data_source="新浪财务指标+摘要",
+                observed_at=observed_at,
+            )
     return len(rows)
 
 

@@ -96,3 +96,63 @@ class DailyUpdateAndReportTests(unittest.TestCase):
         self.assertIn("缺少质量登记评级日 0 个", text)
         self.assertIn("质量登记可用评级日 2 个", text)
         self.assertIn("实际具有成熟收益并进入分析的评级日 0 个", text)
+
+    def test_report_discloses_financial_evidence_counts(self):
+        with sqlite3.connect(self.db) as conn:
+            conn.executemany(
+                "INSERT INTO stock_basic(code,name) VALUES (?,?)",
+                [("000001", "甲"), ("000002", "乙"), ("000003", "丙")],
+            )
+            conn.executemany(
+                """INSERT INTO financial_observation
+                   (code, report_date, eps, roe, debt_ratio, gross_margin, disclosure_date,
+                    date_quality, date_source, data_source, value_hash, first_observed_at, last_observed_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                [
+                    ("000001", "2025-09-30", 1.0, 10.0, 20.0, 30.0, "2025-10-31",
+                     "actual", "src", "ds", "h1", "2025-11-01 00:00:00", "2025-11-01 00:00:00"),
+                    ("000002", "2025-09-30", None, None, None, None, "2025-10-31",
+                     "estimated_deadline", "src", "ds", "h2", "2025-11-01 00:00:00", "2025-11-01 00:00:00"),
+                ],
+            )
+            conn.executemany(
+                """INSERT INTO rating_run (as_of_date, model_version, data_quality, rated_count)
+                   VALUES (?,?,?,?)""",
+                [("2026-01-20", "rule3f-v1", "verified", 3), ("2026-01-21", "rule3f-v1", "verified", 1)],
+            )
+            conn.executemany(
+                """INSERT INTO rating_financial_input (run_id, code, observation_id, selection_status)
+                   VALUES (?,?,?,?)""",
+                [
+                    (1, "000001", 1, "selected_actual"),
+                    (1, "000002", 2, "selected_estimated"),
+                    (1, "000003", None, "no_eligible_observation"),
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO stock_rating (code, rate_date, rating, total_score, value_score, momentum_score, quality_score) "
+                "VALUES (?,?,?,?,?,?,?)",
+                [("000001", "2026-01-20", "A", 80, 80, 80, 80),
+                 ("000002", "2026-01-20", "B", 60, 60, 60, 60),
+                 ("000003", "2026-01-20", "C", 40, 40, 40, 40)],
+            )
+            conn.executemany(
+                "INSERT INTO rating_performance (code, rate_date, rating, total_score, return_20d) VALUES (?,?,?,?,?)",
+                [("000001", "2026-01-20", "A", 80, 1),
+                 ("000002", "2026-01-20", "B", 60, 2),
+                 ("000003", "2026-01-20", "C", 40, 3)],
+            )
+        with mock.patch.object(reports, "get_conn", lambda: db_context(self.db)):
+            df = reports.load_performance(20, 1)
+        self.assertEqual(df.attrs["financial_actual_inputs"], 1)
+        self.assertEqual(df.attrs["financial_estimated_inputs"], 1)
+        self.assertEqual(df.attrs["financial_missing_inputs"], 1)
+        self.assertEqual(df.attrs["financial_unregistered_runs"], 1)
+        self.assertEqual(df.attrs["financial_null_factor_inputs"], 1)
+        report = reports.build_report(df, reports.compute_grade_stats(df, 1), {}, 20)
+        self.assertIn("**实际披露财务观察**：1 条", report)
+        self.assertIn("**估算披露财务观察**：1 条", report)
+        self.assertIn("**无合格财务观察**：1 条", report)
+        self.assertIn("**未登记财务输入的旧跑批**：1 个", report)
+        self.assertIn("**所选观察存在空因子**：1 条", report)
+        self.assertIn("**所选非标准报告期**：0 条", report)

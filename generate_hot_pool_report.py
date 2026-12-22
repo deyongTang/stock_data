@@ -24,27 +24,74 @@ def _num(value, digits=1) -> str:
     return "—" if value is None else f"{float(value):.{digits}f}"
 
 
-def load_rows() -> tuple[list[dict], dict]:
-    conn = sqlite3.connect(DB_PATH)
+def load_rows(db_path: Path | None = None) -> tuple[list[dict], dict]:
+    conn = sqlite3.connect(db_path or DB_PATH)
     conn.row_factory = sqlite3.Row
-    latest_rating = conn.execute("SELECT MAX(rate_date) FROM stock_rating").fetchone()[0]
-    latest_quote = conn.execute("SELECT MAX(trade_date) FROM daily_quote").fetchone()[0]
-    latest_flow = conn.execute("SELECT MAX(trade_date) FROM capital_flow_summary").fetchone()[0]
+    # 行情日、评级日、资金流日必须限定在配置的热门池内，禁止用数据库全局 MAX(date)，
+    # 否则池外代码更晚的日期会污染热门池报告的日期口径。
+    pool_ph = ",".join("?" * len(DEFAULT_POOL))
+    latest_rating = conn.execute(
+        f"SELECT MAX(rate_date) FROM stock_rating WHERE code IN ({pool_ph})", DEFAULT_POOL
+    ).fetchone()[0]
+    latest_quote = conn.execute(
+        f"SELECT MAX(trade_date) FROM daily_quote WHERE code IN ({pool_ph})", DEFAULT_POOL
+    ).fetchone()[0]
+    flow_dates = []
+    for table in ("capital_flow", "capital_flow_summary"):
+        val = conn.execute(
+            f"SELECT MAX(trade_date) FROM {table} WHERE code IN ({pool_ph})", DEFAULT_POOL
+        ).fetchone()[0]
+        if val:
+            flow_dates.append(val)
+    latest_flow = max(flow_dates) if flow_dates else None
+
+    # 最新评级日对应的评级跑批及其财务输入登记状态。
+    # 只展示当时被选中 / 显式标记缺失的财务证据，绝不把最新 financial_indicator 描述为当时可用证据。
+    fin_registered = False
+    fin_by_code: dict[str, dict] = {}
+    if latest_rating is not None:
+        rating_run_row = conn.execute(
+            "SELECT run_id FROM rating_run WHERE as_of_date=? AND model_version='rule3f-v1'",
+            (latest_rating,),
+        ).fetchone()
+        if rating_run_row is not None:
+            inputs = conn.execute(
+                "SELECT code, observation_id, selection_status FROM rating_financial_input WHERE run_id=?",
+                (rating_run_row["run_id"],),
+            ).fetchall()
+            if inputs:
+                fin_registered = True
+                observation_ids = [r["observation_id"] for r in inputs if r["observation_id"] is not None]
+                obs_by_id = {}
+                if observation_ids:
+                    placeholders = ",".join("?" * len(observation_ids))
+                    for obs in conn.execute(
+                        f"SELECT observation_id, report_date, date_quality FROM financial_observation "
+                        f"WHERE observation_id IN ({placeholders})",
+                        observation_ids,
+                    ).fetchall():
+                        obs_by_id[obs["observation_id"]] = obs
+                for r in inputs:
+                    if r["selection_status"] == "no_eligible_observation":
+                        fin_by_code[r["code"]] = {"status": "无合格财务观察", "report_date": None}
+                    else:
+                        obs = obs_by_id.get(r["observation_id"])
+                        quality = "actual" if obs and obs["date_quality"] == "actual" else "estimated"
+                        fin_by_code[r["code"]] = {
+                            "status": f"{quality} 披露",
+                            "report_date": obs["report_date"] if obs else None,
+                        }
 
     rows = []
     for code in DEFAULT_POOL:
         row = conn.execute(
             """
             SELECT b.code, b.name, b.industry, r.rating, r.total_score, r.value_score,
-                   r.momentum_score, r.quality_score, q.trade_date, q.close,
-                   f.report_date, f.roe, f.debt_ratio
+                   r.momentum_score, r.quality_score, q.trade_date, q.close
             FROM stock_basic b
             LEFT JOIN stock_rating r ON r.code=b.code AND r.rate_date=?
             LEFT JOIN daily_quote q ON q.code=b.code AND q.trade_date=(
                 SELECT MAX(trade_date) FROM daily_quote WHERE code=b.code
-            )
-            LEFT JOIN financial_indicator f ON f.code=b.code AND f.report_date=(
-                SELECT MAX(report_date) FROM financial_indicator WHERE code=b.code
             )
             WHERE b.code=?
             """,
@@ -53,6 +100,16 @@ def load_rows() -> tuple[list[dict], dict]:
         if not row:
             continue
         item = dict(row)
+        if fin_registered:
+            fin = fin_by_code.get(code)
+            if fin is None:
+                item["financial_evidence"] = "该代码未进入最新评级"
+            elif fin["report_date"]:
+                item["financial_evidence"] = f"{fin['report_date']} · {fin['status']}"
+            else:
+                item["financial_evidence"] = fin["status"]
+        else:
+            item["financial_evidence"] = "财务输入未登记（旧跑批）"
         flows = conn.execute(
             """
             SELECT trade_date, net_inflow
@@ -80,7 +137,13 @@ def load_rows() -> tuple[list[dict], dict]:
         rows.append(item)
     conn.close()
     rows.sort(key=lambda r: r["total_score"] if r["total_score"] is not None else -1, reverse=True)
-    return rows, {"rating_date": latest_rating, "quote_date": latest_quote, "flow_date": latest_flow}
+    return rows, {
+        "rating_date": latest_rating,
+        "quote_date": latest_quote,
+        "flow_date": latest_flow,
+        "rating_stale": bool(latest_rating and latest_quote) and latest_rating < latest_quote,
+        "financial_registered": fin_registered,
+    }
 
 
 def research_status(row: dict) -> tuple[str, str]:
@@ -112,7 +175,8 @@ def candidate_card(row: dict) -> str:
       <div class=\"score\">{_num(row['total_score'])}<small>/100</small></div>
       <div class=\"factor-row\">价值 {_num(row['value_score'])} · 动量 {_num(row['momentum_score'])} · 质量 {_num(row['quality_score'])}</div>
       <p><strong>下一步：</strong>{_esc(next_question(row))}</p>
-      <p class=\"flow\">{_esc(row['flow_label'])}</p>
+      <p class=\"flow\">资金流：{_esc(row['flow_label'])}</p>
+      <p class=\"flow\">财务证据：{_esc(row['financial_evidence'])}</p>
       <div class=\"news\">{news}</div>
     </article>"""
 
@@ -128,7 +192,8 @@ def build_html(rows: list[dict], meta: dict) -> str:
           <td>{_esc(r['industry'])}</td><td><span class=\"grade grade-{_esc(r['rating'])}\">{_esc(r['rating'])}</span></td>
           <td>{_num(r['total_score'])}</td><td>{_num(r['value_score'])}</td>
           <td>{_num(r['momentum_score'])}</td><td>{_num(r['quality_score'])}</td>
-          <td>{_num(r['close'], 2)}</td><td>{_esc(r['flow_label'])}</td>
+          <td>{_num(r['close'], 2)}</td><td>{_esc(r['financial_evidence'])}</td>
+          <td>{_esc(r['flow_label'])}</td>
         </tr>"""
         for i, r in enumerate(rows, 1)
     )
@@ -138,6 +203,20 @@ def build_html(rows: list[dict], meta: dict) -> str:
         f"价值/质量/动量综合筛选未通过；{_esc(next_question(r))}</li>"
         for r in deprioritized
     ) or "<li>暂无</li>"
+
+    # 日期安全：行情日、评级日、资金流日分别展示；陈旧与未登记显著标记。
+    stale_notice = (
+        f"<div class=\"notice\"><strong>⚠️ 评级陈旧，不代表当日结果：</strong>"
+        f"评级日 {meta['rating_date']} 早于行情日 {meta['quote_date']}。"
+        f"当前展示的评级基于旧行情横截面，仅作研究队列参考，不作当日结论。</div>"
+        if meta.get("rating_stale") else ""
+    )
+    financial_notice = (
+        f"<div class=\"notice\"><strong>财务输入未登记：</strong>"
+        f"评级日 {meta['rating_date']} 缺少 P0-04 rating_financial_input 登记，"
+        f"本报告无法展示当时实际使用的财务观察；不把最新 financial_indicator 当作当时可用证据。</div>"
+        if not meta.get("financial_registered") and meta.get("rating_date") else ""
+    )
     return f"""<!doctype html>
 <html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">
 <title>A 股热门池量化评级与投研优先级</title>
@@ -157,14 +236,15 @@ def build_html(rows: list[dict], meta: dict) -> str:
   .foot {{ color:var(--muted); font-size:13px }} .split {{ display:grid; grid-template-columns:1.1fr .9fr; gap:18px }} ul {{ padding-left:20px }}
   @media(max-width:760px) {{ .wrap{{padding:18px 12px}} header{{padding:24px}} h1{{font-size:25px}} .tiles,.funnel,.split{{grid-template-columns:1fr 1fr}} .section{{padding:16px}} }} @media(max-width:480px) {{ .tiles,.funnel,.split{{grid-template-columns:1fr}} }}
 </style></head><body><main class=\"wrap\">
-<header><h1>A 股热门池｜量化评级与投研优先级</h1><p class=\"sub\">24 只热门标的 · 评级/行情截至 {meta['rating_date']} · 本地数据库驱动的研究队列</p></header>
-<div class=\"notice\"><strong>使用边界：</strong>这是研究优先级报告，不是买卖建议。评级为全市场横截面因子分数（价值 30% / 动量 30% / 质量 40%）；资金流仅显示方向，不采用未确认单位的绝对金额。</div>
+<header><h1>A 股热门池｜量化评级与投研优先级</h1><p class=\"sub\">{len(DEFAULT_POOL)} 只热门标的 · 行情日 {meta['quote_date']} · 评级日 {meta['rating_date']} · 本地数据库驱动的研究队列</p></header>
+<div class=\"notice\"><strong>使用边界：</strong>这是研究优先级报告，不是买卖建议。评级为全市场横截面因子分数（价值 30% / 动量 30% / 质量 40%）；资金流仅显示方向，不采用未确认单位的绝对金额。行情日、评级日、资金流日分别展示，可能不属于同一交易日。</div>
+{stale_notice}{financial_notice}
 <section class=\"tiles\"><div class=\"tile\"><b>{len(rows)}</b><span>热门池覆盖</span></div><div class=\"tile\"><b>{grades['A']}</b><span>A 档：深入研究候选</span></div><div class=\"tile\"><b>{grades['B']}</b><span>B 档：观察 / 等待触发</span></div><div class=\"tile\"><b>{len(deprioritized)}</b><span>C/D/F：仅筛选信号</span></div></section>
 <section class=\"section\"><h2>研究队列结论</h2><div class=\"funnel\"><div class=\"advance-box\"><strong>深入研究候选 · {len(advanced)}</strong><br>贵州茅台、陕西煤业、中国中免、恒瑞医药、五粮液、伊利股份、海康威视。共同特征是综合因子进入 A 档；下一步是逐一验证盈利持续性与估值是否已充分反映。</div><div class=\"watch-box\"><strong>观察 / 等待触发 · {len(watch)}</strong><br>以银行、家电、券商及部分成长龙头为主，具备至少一项强因子，但尚缺完整的质量、估值或催化验证。</div><div class=\"screen-box\"><strong>暂不提高优先级 · {len(deprioritized)}</strong><br>筛选分数偏低不等于基本面结论；在出现盈利质量、估值或趋势改善前，先列为重新核验对象。</div></div></section>
-<section class=\"section\"><h2>完整评级板</h2><div class=\"table-wrap\"><table><thead><tr><th>#</th><th>标的</th><th>行业</th><th>评级</th><th>总分</th><th>价值</th><th>动量</th><th>质量</th><th>最新收盘</th><th>资金流方向</th></tr></thead><tbody>{table}</tbody></table></div></section>
+<section class=\"section\"><h2>完整评级板</h2><div class=\"table-wrap\"><table><thead><tr><th>#</th><th>标的</th><th>行业</th><th>评级</th><th>总分</th><th>价值</th><th>动量</th><th>质量</th><th>最新收盘</th><th>财务证据</th><th>资金流方向</th></tr></thead><tbody>{table}</tbody></table></div></section>
 <section class=\"section\"><h2>优先研究卡片</h2><div class=\"cards\">{top_cards}</div></section>
 <section class=\"section split\"><div><h2>暂缓 / 重新核验</h2><ul>{low_rows}</ul></div><div><h2>下一轮研究要回答的问题</h2><ol><li><strong>盈利：</strong>最新财报中的收入、利润与现金流是否支持因子分数？</li><li><strong>估值：</strong>当前价格已经计入多少增长、复苏或红利预期？</li><li><strong>催化：</strong>未来 60–90 日有无可验证的业绩、经营或政策节点？</li><li><strong>证伪：</strong>哪个 KPI、财报项目或事件会使候选从“深入研究”降级？</li></ol></div></section>
-<section class=\"section foot\"><h2>数据与证据边界</h2><p><strong>本地事实：</strong>SQLite 的 <code>stock_rating</code>、<code>daily_quote</code>、<code>financial_indicator</code>、<code>capital_flow_summary</code>、<code>stock_news</code>、<code>stock_concept</code>。评级日期 {meta['rating_date']}；最新行情 {meta['quote_date']}；最新资金流 {meta['flow_date']}。</p><p><strong>缺口：</strong>本报告未接入实时估值、卖方一致预期、持仓/融券、完整公告正文或行业供需数据库。因此“市场已定价什么”与个股催化仅作为下一步尽调问题，不作确定性判断。</p></section>
+<section class=\"section foot\"><h2>数据与证据边界</h2><p><strong>本地事实：</strong>SQLite 的 <code>stock_rating</code>、<code>daily_quote</code>、<code>rating_financial_input</code>/<code>financial_observation</code>、<code>capital_flow_summary</code>、<code>stock_news</code>、<code>stock_concept</code>。三组日期分别展示、可能不同日：评级日 {meta['rating_date']}；行情日 {meta['quote_date']}；资金流日 {meta['flow_date']}。</p><p><strong>缺口：</strong>本报告未接入实时估值、卖方一致预期、持仓/融券、完整公告正文或行业供需数据库。因此“市场已定价什么”与个股催化仅作为下一步尽调问题，不作确定性判断。</p></section>
 </main></body></html>"""
 
 

@@ -28,6 +28,12 @@ def format_quality_summary(df: pd.DataFrame) -> list[str]:
         f"质量排除：缺少质量登记评级日 {df.attrs.get('unregistered_dates', 0)} 个",
         f"质量登记可用评级日 {df.attrs.get('quality_usable_dates', 0)} 个",
         f"实际具有成熟收益并进入分析的评级日 {df.attrs.get('analysis_dates', 0)} 个",
+        f"财务输入：实际披露观察 {df.attrs.get('financial_actual_inputs', 0)} 条",
+        f"财务输入：估算披露观察 {df.attrs.get('financial_estimated_inputs', 0)} 条",
+        f"财务输入：无合格观察 {df.attrs.get('financial_missing_inputs', 0)} 条",
+        f"财务输入：未登记旧跑批 {df.attrs.get('financial_unregistered_runs', 0)} 个",
+        f"财务输入：所选观察存在空因子 {df.attrs.get('financial_null_factor_inputs', 0)} 条",
+        f"财务输入：所选非标准报告期 {df.attrs.get('financial_nonstandard_inputs', 0)} 条",
     ]
 
 
@@ -68,10 +74,45 @@ def load_performance(horizon: int, min_samples: int) -> pd.DataFrame:
             """,
             conn,
         )
+        has_financial_inputs = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rating_financial_input'"
+        ).fetchone() is not None
+        if has_financial_inputs:
+            financial_counts = conn.execute(
+                """
+                SELECT
+                    SUM(i.selection_status='selected_actual'),
+                    SUM(i.selection_status='selected_estimated'),
+                    SUM(i.selection_status='no_eligible_observation'),
+                    SUM(i.observation_id IS NOT NULL AND (
+                        o.eps IS NULL OR o.roe IS NULL OR o.debt_ratio IS NULL OR o.gross_margin IS NULL
+                    )),
+                    SUM(i.observation_id IS NOT NULL AND substr(o.report_date,6,5)
+                        NOT IN ('03-31','06-30','09-30','12-31'))
+                FROM rating_financial_input i
+                JOIN rating_run r ON r.run_id=i.run_id
+                LEFT JOIN financial_observation o ON o.observation_id=i.observation_id
+                WHERE r.data_quality!='invalid_stale_price'
+                """
+            ).fetchone()
+            unregistered_runs = conn.execute(
+                """SELECT COUNT(*) FROM rating_run r
+                   WHERE r.data_quality!='invalid_stale_price'
+                     AND NOT EXISTS (SELECT 1 FROM rating_financial_input i WHERE i.run_id=r.run_id)"""
+            ).fetchone()[0]
+        else:
+            financial_counts = (0, 0, 0, 0, 0)
+            unregistered_runs = quality_counts[2] or 0
     df.attrs["invalid_dates"] = quality_counts[0] or 0
     df.attrs["unregistered_dates"] = quality_counts[1] or 0
     df.attrs["quality_usable_dates"] = quality_counts[2] or 0
     df.attrs["analysis_dates"] = df["rate_date"].nunique() if not df.empty else 0
+    df.attrs["financial_actual_inputs"] = financial_counts[0] or 0
+    df.attrs["financial_estimated_inputs"] = financial_counts[1] or 0
+    df.attrs["financial_missing_inputs"] = financial_counts[2] or 0
+    df.attrs["financial_null_factor_inputs"] = financial_counts[3] or 0
+    df.attrs["financial_nonstandard_inputs"] = financial_counts[4] or 0
+    df.attrs["financial_unregistered_runs"] = unregistered_runs
     if df.empty or len(df) < min_samples:
         empty = pd.DataFrame()
         empty.attrs = df.attrs
@@ -134,6 +175,12 @@ def build_report(df: pd.DataFrame, grade_stats: pd.DataFrame,
         f"**因缺少质量登记而排除的评级日**：{df.attrs.get('unregistered_dates', 0)} 个  ",
         f"**质量登记可用评级日**：{df.attrs.get('quality_usable_dates', 0)} 个  ",
         f"**实际具有成熟收益并进入分析的评级日**：{df.attrs.get('analysis_dates', 0)} 个  ",
+        f"**实际披露财务观察**：{df.attrs.get('financial_actual_inputs', 0)} 条  ",
+        f"**估算披露财务观察**：{df.attrs.get('financial_estimated_inputs', 0)} 条  ",
+        f"**无合格财务观察**：{df.attrs.get('financial_missing_inputs', 0)} 条  ",
+        f"**未登记财务输入的旧跑批**：{df.attrs.get('financial_unregistered_runs', 0)} 个  ",
+        f"**所选观察存在空因子**：{df.attrs.get('financial_null_factor_inputs', 0)} 条  ",
+        f"**所选非标准报告期**：{df.attrs.get('financial_nonstandard_inputs', 0)} 条  ",
         f"**市场同期平均收益**：{market_avg}%  ",
         "",
         "---",

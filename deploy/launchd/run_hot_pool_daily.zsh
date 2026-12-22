@@ -3,7 +3,7 @@
 
 set -u
 
-PROJECT_ROOT="/Users/deyong/唐德勇/量化/stock_data"
+PROJECT_ROOT="/Users/deyong/唐德勇/02_量化研究/stock_data"
 LOCK_DIR="$PROJECT_ROOT/var/locks/hot_pool_daily.lock"
 export TZ="Asia/Shanghai"
 

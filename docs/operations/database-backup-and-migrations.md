@@ -2,7 +2,7 @@
 
 > 状态：已启用（P0-01）
 > 负责人：研发工程师
-> 最后更新：2026-07-24
+> 最后更新：2026-08-02
 
 本手册规定生产 SQLite 数据库的备份、验证和后续迁移操作。生产库是
 仓库根目录的 `a_stock.db`；它和运行日志、报告、备份均被 Git 忽略。
@@ -85,3 +85,45 @@ sqlite3 /tmp/a_stock_migration_trial.db "PRAGMA integrity_check;"
 - `stock_rating`、`rating_performance`、`rating_exclusion` 行数和逻辑哈希未变化；
 - 未登记评级日为 0，`market_calendar` 与 `daily_quote` 最大日期均为 `2026-07-31`；
 - 应用后 `PRAGMA integrity_check` 为 `ok`。
+
+## P0-03 生产应用记录
+
+执行日期：2026-08-01。P0-03 独立复验通过后，使用 SQLite online backup API 创建生产应用前备份；用户随后明确批准执行生产迁移。
+
+| 项目 | 路径 | 大小 | SHA-256 | `integrity_check` |
+| --- | --- | ---: | --- | --- |
+| 应用前生产库 | `a_stock.db` | 121,528,320 bytes | `57c28a12c3fbe1b0c840eb3422afc2e59d28ef2ef99255130a45304d07906560` | `ok` |
+| 应用前在线备份 | `var/backups/a_stock_pre_p003_20260801.db` | 121,528,320 bytes | `57344892a05eee61ce194bab99c16491de962ab294c1858a0fee62de0e4a8797` | `ok` |
+
+隔离副本成功应用并重复检查后，在生产库执行 `python3 migrations/runner.py --db a_stock.db`。结果：
+
+- `0001/0002` 均为 `applied`；`0002` checksum 为 `2836e3375e64f54c53682c45a3489e24ad5f8398e5cb61d15284cce41e851dd6`；
+- 新建 `daily_quote_lineage`，应用后为 0 行，没有历史回填；
+- `daily_quote`、`market_calendar`、`rating_run`、`rating_exclusion` 的逐表逻辑哈希与应用前完全一致；
+- `PRAGMA foreign_key_check` 无异常，`PRAGMA integrity_check = ok`；
+- 应用后生产库 SHA-256 为 `0252590b09643d23ba7fc23c94918a9a387c04226f49c47aa513aab0cf09f213`。
+
+## P0-04 生产发布记录
+
+执行日期：2026-08-02。用户明确批准执行 `0003`、巨潮近四期批量披露抓取与存量财务观察登记，并明确发布日不运行评级。执行前确认无 `focus_pool`、财务、行情或评级写任务。
+
+| 项目 | 路径 | 大小 | SHA-256 | `integrity_check` |
+| --- | --- | ---: | --- | --- |
+| 发布前生产库 | `a_stock.db` | 121,544,704 bytes | `8788b48d435d27a1bb88c185e5dfe6baafbcfd317db4db50a4811206a337c5f3` | `ok` |
+| 发布前在线备份 | `var/backups/a_stock_pre_p004_20260802.db` | 121,544,704 bytes | `bff28daebaeb3279063c5b8e27c994b07f20ba537dc6361940c2bd1a835cca6e` | `ok` |
+| 发布后生产库 | `a_stock.db` | 300,736,512 bytes | `40f49d8b2f4446cbee42d3cadd6d446c887ce544fa0aacf9913098a30ec2a16d` | `ok` |
+
+执行结果：
+
+- `0001/0002/0003` 均为 `applied`；`0003` checksum 为 `a0871c4aacb8823430c85efb9a5649edf795a5ba675fbb3cd0fcfa52cf6c2c4c`；
+- 巨潮只执行 4 次沪深京全市场批量请求，报告期为 `2026半年报,2026一季,2025年报,2025三季`，没有逐股票请求；
+- 当前 `financial_disclosure` 为 283,192 行：actual 16,471、estimated 266,703、unresolved 18；
+- 当前 `financial_observation` 为 293,950 行：披露抓取生成 actual 16,347，存量登记生成 actual 16,347、estimated 261,256；
+- 存量登记 dry-run 为 `rows=277621 actual=16347 estimated=261256 unresolved=18`；两次 `--apply` 均为 `eligible=277603 unresolved=18`；
+- 两次 apply 后 `financial_disclosure`、`financial_observation`、`rating_financial_input` 和 `sqlite_sequence` 的行数及逻辑哈希完全一致；
+- `daily_quote`、`financial_indicator`、`stock_rating`、`rating_run`、`rating_exclusion`、`market_calendar` 的发布前后行数及逻辑哈希完全一致；
+- `rating_financial_input` 仍为 0 行，`stock_rating` 仍为 41,223 行，确认发布日没有运行评级；
+- `PRAGMA foreign_key_check` 为 0 条异常，`PRAGMA integrity_check = ok`；
+- 固定样本 `000001`、`300750`、`600519` 在 2026-08-02 截面均为 `no_eligible_observation`，在 2026-08-03 截面均选择 2026 一季报 actual observation，符合严格大于门槛。
+
+常规回滚只允许回退代码并保留三张新增表；禁止手工删除表或修改迁移账本。只有出现数据库完整性问题时，才在停止写入并获得单独批准后恢复上述在线备份。

@@ -1,0 +1,41 @@
+"""External financial data source adapters."""
+
+from .fuyao import (
+    DEFAULT_BASE_URL,
+    FuyaoApiError,
+    FuyaoAuthError,
+    FuyaoClient,
+    FuyaoDailyLimitError,
+    FuyaoError,
+    FuyaoRateLimitError,
+    ensure_stock_basic,
+    export_gemini_brief,
+    from_thscode,
+    load_api_key,
+    sync_boards,
+    sync_daily_quotes,
+    sync_financials,
+    sync_news_and_notices,
+    sync_valuations,
+    to_thscode,
+)
+
+__all__ = [
+    "DEFAULT_BASE_URL",
+    "FuyaoApiError",
+    "FuyaoAuthError",
+    "FuyaoClient",
+    "FuyaoDailyLimitError",
+    "FuyaoError",
+    "FuyaoRateLimitError",
+    "ensure_stock_basic",
+    "export_gemini_brief",
+    "from_thscode",
+    "load_api_key",
+    "sync_boards",
+    "sync_daily_quotes",
+    "sync_financials",
+    "sync_news_and_notices",
+    "sync_valuations",
+    "to_thscode",
+]

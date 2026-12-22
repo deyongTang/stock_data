@@ -134,17 +134,28 @@ def _select_run_dates(conn, requested_date: str | None, gate_threshold: float):
 
 
 def _load_factor_raw_data(conn, as_of_date: str, momentum_base_date: str):
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='financial_observation'"
+    ).fetchone() is None:
+        raise RatingError("缺少 financial_observation；请先应用 P0-04 迁移 0003")
     fin = pd.read_sql_query(
         """
-        WITH latest AS (
-            SELECT code, MAX(report_date) AS max_date
-            FROM financial_indicator GROUP BY code
+        WITH eligible AS (
+            SELECT o.*,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY o.code
+                       ORDER BY o.report_date DESC, o.first_observed_at DESC, o.observation_id DESC
+                   ) AS rn
+            FROM financial_observation o
+            WHERE date(o.disclosure_date) < date(?)
+              AND date(o.first_observed_at) < date(?)
         )
-        SELECT f.code, f.eps, f.roe, f.debt_ratio, f.gross_margin
-        FROM financial_indicator f
-        JOIN latest l ON f.code = l.code AND f.report_date = l.max_date
+        SELECT code, observation_id, report_date, disclosure_date, first_observed_at,
+               date_quality, revenue, net_profit, eps, roe, debt_ratio, gross_margin
+        FROM eligible WHERE rn = 1
         """,
         conn,
+        params=(as_of_date, as_of_date),
     )
     prices = pd.read_sql_query(
         """
@@ -170,19 +181,26 @@ def _load_factor_raw_data(conn, as_of_date: str, momentum_base_date: str):
             exclusions.append((row.code, "no_momentum_base_quote"))
     df = df.dropna(subset=["latest_close", "close_20d_ago"])
     df = df.merge(fin, on="code", how="left")
+    financial_inputs = []
+    for row in df[["code", "observation_id", "date_quality"]].itertuples(index=False):
+        if pd.isna(row.observation_id):
+            financial_inputs.append((row.code, None, "no_eligible_observation"))
+        else:
+            status = "selected_actual" if row.date_quality == "actual" else "selected_estimated"
+            financial_inputs.append((row.code, int(row.observation_id), status))
     df["mom_20d"] = (df["latest_close"] / df["close_20d_ago"] - 1) * 100
     df["pe_approx"] = df.apply(
         lambda r: r["latest_close"] / r["eps"] if pd.notna(r["eps"]) and r["eps"] > 0 else 9999,
         axis=1,
     )
-    return df, exclusions
+    return df, exclusions, financial_inputs
 
 
 def load_factor_raw_data(as_of_date: str | None = None, gate_threshold: float = DEFAULT_GATE_THRESHOLD) -> pd.DataFrame:
     """Load the strict, eligible factor cross-section without calculating scores."""
     with get_conn() as conn:
         run, base_date = _select_run_dates(conn, as_of_date, gate_threshold)
-        df, _ = _load_factor_raw_data(conn, run["trade_date"], base_date)
+        df, _, _ = _load_factor_raw_data(conn, run["trade_date"], base_date)
     return df
 
 
@@ -201,7 +219,7 @@ def compute_ratings(as_of_date: str | None = None, gate_threshold: float = DEFAU
     try:
         with get_conn() as conn:
             run, base_date = _select_run_dates(conn, as_of_date, gate_threshold)
-            df, exclusions = _load_factor_raw_data(conn, run["trade_date"], base_date)
+            df, exclusions, financial_inputs = _load_factor_raw_data(conn, run["trade_date"], base_date)
     except RatingGateError as error:
         log_fetch("rating_gate", None, "failed", str(error))
         raise
@@ -242,6 +260,7 @@ def compute_ratings(as_of_date: str | None = None, gate_threshold: float = DEFAU
         "config_json": json.dumps({"weights": WEIGHTS, "rating_bands": RATING_BANDS}, ensure_ascii=False, sort_keys=True),
     }
     result.attrs["rating_exclusions"] = exclusions
+    result.attrs["rating_financial_inputs"] = financial_inputs
     result.attrs["factor_input"] = df.copy()
     return result
 

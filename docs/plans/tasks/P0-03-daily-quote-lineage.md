@@ -1,6 +1,6 @@
 # P0-03：修复单日行情派生值并建立字段组血缘
 
-> 状态：返工完成，待独立复验
+> 状态：生产应用并验收通过（2026-08-01）
 > 优先级：P0 / G1 数据可信
 > 设计与验收：总工程师
 > 实施：研发工程师
@@ -175,3 +175,30 @@ python audit_daily_quote_lineage.py --db <绝对副本路径> --start 2026-07-24
 5. `docs: define daily quote source boundaries`
 
 每个提交必须保持离线测试可运行。完成后等待总工程师验收，不得执行生产迁移或启动 P0-04。
+
+## 十、独立复验记录
+
+> 复验日期：2026-08-01　复验范围：代码、离线测试、生产在线副本和兼容入口
+
+- 完整离线回归：`python3 -m unittest discover -s tests -v`，36 项全部通过；其中 13 项为 P0-03 专项测试。
+- 三种写入顺序均已覆盖：腾讯历史→实时快照、东方财富历史→实时快照、实时快照→腾讯历史；OHLCV、派生字段、成交额/换手率最终归属符合字段组边界。
+- 腾讯与实时快照两条写入路径均验证业务数据和血缘同事务回滚；审计 CLI 验证为只读并拒绝相对路径。
+- 生产在线副本应用 `0002` 前后，`daily_quote`、`market_calendar`、`rating_run`、`rating_exclusion` 的 SQLite `sha3_query` 逻辑哈希逐表完全一致；迁移重复执行幂等。
+- 副本应用后 `daily_quote_lineage` 为 0 行，符合“纯 DDL、不猜测历史来源、不自动回填”的设计；2026-07-24 至 2026-07-31 的 22,397 行历史行情均被审计为 `legacy_unknown`。
+- 迁移前后 `PRAGMA integrity_check = ok`，`PRAGMA foreign_key_check` 无异常；四个相关 CLI `--help` 正常，`mcp_server` 导入正常。
+- 已创建生产应用前在线备份 `var/backups/a_stock_pre_p003_20260801.db` 并通过完整性检查。生产库仍仅登记迁移 `0001`，本次复验未应用 `0002`。
+
+复验结论：P0-03 代码与迁移满足生产应用条件。依据生产迁移规程，必须取得单独批准后才能把 `0002` 应用于生产库；批准前不得启动 P0-04。
+
+## 十一、生产应用与验收记录
+
+> 应用日期：2026-08-01　批准：用户明确回复“批准执行 0002 生产迁移”
+
+- 应用前 `0001 applied / 0002 pending`，生产库与在线备份 `var/backups/a_stock_pre_p003_20260801.db` 的 `PRAGMA integrity_check` 均为 `ok`；备份 SHA-256 为 `57344892a05eee61ce194bab99c16491de962ab294c1858a0fee62de0e4a8797`。
+- 使用 `python3 migrations/runner.py --db a_stock.db` 应用迁移；账本登记 `0002_add_daily_quote_lineage.sql`，checksum 为 `2836e3375e64f54c53682c45a3489e24ad5f8398e5cb61d15284cce41e851dd6`。
+- 应用后 `0001/0002` 均为 `applied`；`daily_quote_lineage` 存在且为 0 行，符合纯 DDL、禁止猜测历史来源的设计。
+- `daily_quote`、`market_calendar`、`rating_run`、`rating_exclusion` 的迁移后逻辑哈希与迁移前逐表完全一致。
+- 2026-07-24 至 2026-07-31 的 22,397 行历史行情均审计为 `legacy_unknown`，异常组合为 0；没有执行历史回填。
+- `PRAGMA foreign_key_check` 无异常，`PRAGMA integrity_check = ok`；应用后生产库 SHA-256 为 `0252590b09643d23ba7fc23c94918a9a387c04226f49c47aa513aab0cf09f213`。
+
+**P0-03 通过生产验收，允许 P0-04 正式开工。**

@@ -229,3 +229,176 @@ CREATE TABLE IF NOT EXISTS daily_quote_lineage (
     PRIMARY KEY (code, trade_date),
     FOREIGN KEY (code, trade_date) REFERENCES daily_quote(code, trade_date)
 );
+
+-- 16. 财务报告披露日期；披露事实可先于本地指标到达。
+CREATE TABLE IF NOT EXISTS financial_disclosure (
+    code TEXT NOT NULL,
+    report_date TEXT NOT NULL,
+    disclosure_date TEXT,
+    date_quality TEXT NOT NULL CHECK (date_quality IN ('actual', 'estimated_deadline', 'unresolved')),
+    date_source TEXT NOT NULL,
+    source_detail TEXT,
+    observed_at TEXT NOT NULL,
+    PRIMARY KEY (code, report_date),
+    FOREIGN KEY (code) REFERENCES stock_basic(code),
+    CHECK (
+        (date_quality = 'unresolved' AND disclosure_date IS NULL)
+        OR (date_quality IN ('actual', 'estimated_deadline') AND disclosure_date IS NOT NULL)
+    )
+);
+
+-- 17. 不可变财务观察；相同报告期的重述值追加版本而不是覆盖。
+CREATE TABLE IF NOT EXISTS financial_observation (
+    observation_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    code TEXT NOT NULL,
+    report_date TEXT NOT NULL,
+    revenue REAL,
+    net_profit REAL,
+    eps REAL,
+    roe REAL,
+    debt_ratio REAL,
+    gross_margin REAL,
+    disclosure_date TEXT NOT NULL,
+    date_quality TEXT NOT NULL CHECK (date_quality IN ('actual', 'estimated_deadline')),
+    date_source TEXT NOT NULL,
+    data_source TEXT NOT NULL,
+    value_hash TEXT NOT NULL,
+    first_observed_at TEXT NOT NULL,
+    last_observed_at TEXT NOT NULL,
+    UNIQUE (code, report_date, disclosure_date, date_quality, data_source, value_hash),
+    FOREIGN KEY (code) REFERENCES stock_basic(code)
+);
+CREATE INDEX IF NOT EXISTS idx_finobs_selection
+    ON financial_observation(code, report_date, first_observed_at);
+
+-- 18. 每条新评级实际使用的财务观察；无可用观察也必须显式登记。
+CREATE TABLE IF NOT EXISTS rating_financial_input (
+    run_id INTEGER NOT NULL,
+    code TEXT NOT NULL,
+    observation_id INTEGER,
+    selection_status TEXT NOT NULL CHECK (
+        selection_status IN ('selected_actual', 'selected_estimated', 'no_eligible_observation')
+    ),
+    PRIMARY KEY (run_id, code),
+    FOREIGN KEY (run_id) REFERENCES rating_run(run_id),
+    FOREIGN KEY (observation_id) REFERENCES financial_observation(observation_id),
+    CHECK (
+        (selection_status = 'no_eligible_observation' AND observation_id IS NULL)
+        OR (selection_status IN ('selected_actual', 'selected_estimated') AND observation_id IS NOT NULL)
+    )
+);
+
+-- 19. LLM 评级不可变账本（P0-05A）。五张表数据库层禁止 UPDATE/DELETE（见触发器），
+-- 更正只能新增 packet/run；同库/截面/schema 的 canonical JSON 哈希可复现。
+CREATE TABLE IF NOT EXISTS llm_evidence_packet (
+    packet_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    code TEXT NOT NULL,
+    evidence_as_of TEXT NOT NULL,
+    schema_version TEXT NOT NULL,
+    canonical_json TEXT NOT NULL,
+    canonical_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+    UNIQUE (code, evidence_as_of, schema_version, canonical_hash),
+    FOREIGN KEY (code) REFERENCES stock_basic(code)
+);
+CREATE INDEX IF NOT EXISTS idx_llm_packet_code_date ON llm_evidence_packet(code, evidence_as_of);
+
+CREATE TABLE IF NOT EXISTS llm_analysis_run (
+    run_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_key TEXT NOT NULL,
+    agent_name TEXT NOT NULL CHECK (agent_name IN ('claude_code', 'codex')),
+    provider TEXT NOT NULL,
+    model_name TEXT NOT NULL,
+    model_version TEXT NOT NULL,
+    prompt_version TEXT NOT NULL,
+    evidence_as_of TEXT NOT NULL,
+    generated_at TEXT NOT NULL,
+    imported_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+    scope_codes_json TEXT NOT NULL,
+    raw_payload_json TEXT NOT NULL,
+    payload_hash TEXT NOT NULL,
+    UNIQUE (run_key)
+);
+CREATE INDEX IF NOT EXISTS idx_llm_run_agent ON llm_analysis_run(agent_name, evidence_as_of);
+
+CREATE TABLE IF NOT EXISTS llm_stock_analysis (
+    analysis_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id INTEGER NOT NULL,
+    packet_id INTEGER NOT NULL,
+    code TEXT NOT NULL,
+    overall_direction TEXT NOT NULL CHECK (overall_direction IN ('long', 'watch', 'avoid')),
+    thesis TEXT NOT NULL,
+    bear_case TEXT NOT NULL,
+    catalysts_json TEXT,
+    risks_json TEXT,
+    entry_condition TEXT,
+    invalidation_condition TEXT,
+    exit_condition TEXT,
+    max_position_pct REAL NOT NULL CHECK (max_position_pct >= 0 AND max_position_pct <= 100),
+    raw_analysis_json TEXT NOT NULL,
+    analysis_hash TEXT NOT NULL,
+    UNIQUE (run_id, code),
+    FOREIGN KEY (run_id) REFERENCES llm_analysis_run(run_id),
+    FOREIGN KEY (packet_id) REFERENCES llm_evidence_packet(packet_id),
+    FOREIGN KEY (code) REFERENCES stock_basic(code)
+);
+CREATE INDEX IF NOT EXISTS idx_llm_analysis_code ON llm_stock_analysis(code);
+CREATE INDEX IF NOT EXISTS idx_llm_analysis_packet ON llm_stock_analysis(packet_id);
+
+CREATE TABLE IF NOT EXISTS llm_horizon_forecast (
+    analysis_id INTEGER NOT NULL,
+    horizon_days INTEGER NOT NULL CHECK (horizon_days IN (5, 20, 60)),
+    direction TEXT NOT NULL CHECK (direction IN ('up', 'flat', 'down')),
+    expected_return_low_pct REAL NOT NULL,
+    expected_return_high_pct REAL NOT NULL,
+    confidence REAL NOT NULL CHECK (confidence >= 0 AND confidence <= 1),
+    CHECK (expected_return_low_pct <= expected_return_high_pct),
+    PRIMARY KEY (analysis_id, horizon_days),
+    FOREIGN KEY (analysis_id) REFERENCES llm_stock_analysis(analysis_id)
+);
+
+CREATE TABLE IF NOT EXISTS llm_evidence_reference (
+    reference_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    analysis_id INTEGER NOT NULL,
+    reference_order INTEGER NOT NULL,
+    evidence_id TEXT NOT NULL,
+    claim TEXT,
+    UNIQUE (analysis_id, reference_order),
+    FOREIGN KEY (analysis_id) REFERENCES llm_stock_analysis(analysis_id)
+);
+CREATE INDEX IF NOT EXISTS idx_llm_ref_evidence ON llm_evidence_reference(evidence_id);
+
+CREATE TRIGGER IF NOT EXISTS trg_llm_evidence_packet_no_update
+BEFORE UPDATE ON llm_evidence_packet
+BEGIN SELECT RAISE(ABORT, 'llm_evidence_packet 不可变：禁止 UPDATE'); END;
+CREATE TRIGGER IF NOT EXISTS trg_llm_evidence_packet_no_delete
+BEFORE DELETE ON llm_evidence_packet
+BEGIN SELECT RAISE(ABORT, 'llm_evidence_packet 不可变：禁止 DELETE'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_llm_analysis_run_no_update
+BEFORE UPDATE ON llm_analysis_run
+BEGIN SELECT RAISE(ABORT, 'llm_analysis_run 不可变：禁止 UPDATE'); END;
+CREATE TRIGGER IF NOT EXISTS trg_llm_analysis_run_no_delete
+BEFORE DELETE ON llm_analysis_run
+BEGIN SELECT RAISE(ABORT, 'llm_analysis_run 不可变：禁止 DELETE'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_llm_stock_analysis_no_update
+BEFORE UPDATE ON llm_stock_analysis
+BEGIN SELECT RAISE(ABORT, 'llm_stock_analysis 不可变：禁止 UPDATE'); END;
+CREATE TRIGGER IF NOT EXISTS trg_llm_stock_analysis_no_delete
+BEFORE DELETE ON llm_stock_analysis
+BEGIN SELECT RAISE(ABORT, 'llm_stock_analysis 不可变：禁止 DELETE'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_llm_horizon_forecast_no_update
+BEFORE UPDATE ON llm_horizon_forecast
+BEGIN SELECT RAISE(ABORT, 'llm_horizon_forecast 不可变：禁止 UPDATE'); END;
+CREATE TRIGGER IF NOT EXISTS trg_llm_horizon_forecast_no_delete
+BEFORE DELETE ON llm_horizon_forecast
+BEGIN SELECT RAISE(ABORT, 'llm_horizon_forecast 不可变：禁止 DELETE'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_llm_evidence_reference_no_update
+BEFORE UPDATE ON llm_evidence_reference
+BEGIN SELECT RAISE(ABORT, 'llm_evidence_reference 不可变：禁止 UPDATE'); END;
+CREATE TRIGGER IF NOT EXISTS trg_llm_evidence_reference_no_delete
+BEFORE DELETE ON llm_evidence_reference
+BEGIN SELECT RAISE(ABORT, 'llm_evidence_reference 不可变：禁止 DELETE'); END;

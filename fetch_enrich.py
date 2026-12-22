@@ -18,12 +18,15 @@ push2 系对部分住宅IP有间歇性连接级风控（表现为连接重置）
     python fetch_enrich.py                                 # 默认热门股池（不建议全市场跑，东财会封）
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import time
 import random
 import urllib.request
 from datetime import datetime
+from pathlib import Path
 
 import requests
 
@@ -32,13 +35,28 @@ from db import get_conn, init_db, log_fetch
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36"
 TENCENT_BATCH_SIZE = 50
 
-# 默认热门股池（用户自选股 + 代表性样本股）
-DEFAULT_POOL = [
-    "300700", "688981", "603650", "603986", "601225",
-    "600519", "000001", "300750", "601398", "600036", "000858", "002415",
-    "600276", "601888", "000651", "600887", "002594", "601012", "600030",
-    "000333", "601318", "600900", "002230", "600438",
-]
+
+def load_hot_pool(path: Path | None = None) -> list[str]:
+    """读取 config/hot_pool.json 的 25 只热门池，保留配置顺序。
+
+    OPS-001 单一来源：fetch_enrich、热门池日报与 hot_pool_daily 共用该配置，
+    不再各自复制列表。fail-closed：重复代码、非法代码显式报错，绝不静默去重，
+    防止"以为维护 25 只、实际被去重成更少"的运营风险。
+    """
+    path = path or Path(__file__).resolve().parent / "config" / "hot_pool.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    codes = data.get("codes")
+    if not isinstance(codes, list) or not codes:
+        raise ValueError(f"{path.name} 必须包含非空 codes 数组")
+    if any(not isinstance(code, str) or not code.isdigit() or len(code) != 6 for code in codes):
+        raise ValueError(f"{path.name} 中的热门池代码必须是 6 位数字字符串")
+    if len(codes) != len(set(codes)):
+        raise ValueError(f"{path.name} 包含重复代码，拒绝加载（不得静默去重）")
+    return list(codes)
+
+
+# 默认热门股池（用户自选股 + 代表性样本股）。单一来源为 config/hot_pool.json。
+DEFAULT_POOL = load_hot_pool()
 
 _last_em_call = [0.0]
 

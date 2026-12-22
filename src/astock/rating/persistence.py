@@ -11,13 +11,16 @@ def save_ratings(df: pd.DataFrame) -> None:
     """Persist one verified rating run and its exclusions atomically."""
     run = df.attrs.get("rating_run")
     exclusions = df.attrs.get("rating_exclusions")
-    if run is None or exclusions is None:
+    financial_inputs = df.attrs.get("rating_financial_inputs")
+    if run is None or exclusions is None or financial_inputs is None:
         raise ValueError("评级结果缺少 P0-02 跑批元数据，拒绝写入")
 
     rows = list(
         df[["code", "rate_date", "value_score", "momentum_score", "quality_score", "total_score", "rating"]]
         .itertuples(index=False, name=None)
     )
+    if {row[0] for row in financial_inputs} != {row[0] for row in rows}:
+        raise ValueError("评级财务输入与评级代码集合不一致，拒绝写入")
     with get_conn() as conn:
         existing = conn.execute(
             "SELECT COUNT(*) FROM stock_rating WHERE rate_date = ?", (run["as_of_date"],)
@@ -31,6 +34,7 @@ def save_ratings(df: pd.DataFrame) -> None:
         if existing_run is not None:
             conn.execute("DELETE FROM stock_rating WHERE rate_date = ?", (run["as_of_date"],))
             conn.execute("DELETE FROM rating_exclusion WHERE run_id = ?", (existing_run["run_id"],))
+            conn.execute("DELETE FROM rating_financial_input WHERE run_id = ?", (existing_run["run_id"],))
         conn.executemany(
             """
             INSERT INTO stock_rating (code, rate_date, value_score, momentum_score, quality_score, total_score, rating)
@@ -70,5 +74,10 @@ def save_ratings(df: pd.DataFrame) -> None:
         conn.executemany(
             "INSERT INTO rating_exclusion (run_id, code, reason) VALUES (?, ?, ?)",
             [(run_id, code, reason) for code, reason in exclusions],
+        )
+        conn.executemany(
+            """INSERT INTO rating_financial_input (run_id, code, observation_id, selection_status)
+               VALUES (?, ?, ?, ?)""",
+            [(run_id, code, observation_id, status) for code, observation_id, status in financial_inputs],
         )
     print(f"已写入 {len(rows)} 条评级记录（评级日期: {run['as_of_date']}）")

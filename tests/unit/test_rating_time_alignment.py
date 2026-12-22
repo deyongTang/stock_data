@@ -14,6 +14,7 @@ SRC = ROOT / "src"
 sys.path.insert(0, str(SRC))
 
 from astock.rating import engine, persistence
+from astock.financial.observations import observe_financial_values, upsert_disclosure
 
 
 @contextlib.contextmanager
@@ -39,8 +40,25 @@ class RatingTimeAlignmentTests(unittest.TestCase):
             for code in ("000001", "000002", "000003"):
                 conn.execute("INSERT INTO stock_basic (code, name) VALUES (?, ?)", (code, code))
                 conn.execute(
-                    "INSERT INTO financial_indicator (code, report_date, eps, roe, debt_ratio) VALUES (?, '2025-12-31', 1, 10, 20)",
+                    "INSERT INTO financial_indicator (code, report_date, eps, roe, debt_ratio) VALUES (?, '2025-09-30', 1, 10, 20)",
                     (code,),
+                )
+                upsert_disclosure(
+                    conn,
+                    code=code,
+                    report_date="2025-09-30",
+                    disclosure_date="2025-10-31",
+                    date_quality="estimated_deadline",
+                    date_source="test_fixture",
+                    observed_at="2025-11-01 12:00:00",
+                )
+                observe_financial_values(
+                    conn,
+                    code=code,
+                    report_date="2025-09-30",
+                    values={"eps": 1, "roe": 10, "debt_ratio": 20},
+                    data_source="test_fixture",
+                    observed_at="2025-11-01 12:00:00",
                 )
             first = date(2026, 1, 1)
             for offset in range(21):
@@ -81,6 +99,7 @@ class RatingTimeAlignmentTests(unittest.TestCase):
             self.assertEqual(run["rated_count"], 1)
             self.assertEqual(run["excluded_count"], 2)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM rating_exclusion").fetchone()[0], 2)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM rating_financial_input").fetchone()[0], 1)
             before = tuple(conn.execute("SELECT quote_count, universe_size, coverage_ratio FROM market_calendar WHERE trade_date = ?", (as_of,)).fetchone())
         with db_context(self.db_path) as conn:
             engine.refresh_market_calendar(conn, 0.5)
@@ -133,4 +152,4 @@ class RatingTimeAlignmentTests(unittest.TestCase):
             ).fetchall()
             ledger = conn.execute("SELECT version FROM schema_migrations").fetchall()
         self.assertEqual(rows, [])
-        self.assertEqual(ledger, [(1,), (2,)])
+        self.assertEqual(ledger, [(1,), (2,), (3,), (4,)])

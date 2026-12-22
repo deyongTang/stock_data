@@ -1,11 +1,25 @@
 ---
 name: a-share-research
-description: Analyze a China A-share company or compare/screen A-shares using this repository's local SQLite database together with current public information. Use when the user asks for a stock analysis, investment-research brief, catalyst/risk review, peer comparison, valuation discussion, earnings/event update, or watchlist decision involving an A-share code or company.
+description: Produce Codex-first GPT-5.6 A-share research ratings from the repository's dated evidence and current public disclosures. Use whenever the user asks to rate, 评级, 股票评级, 分析评级, judge, rank, compare, screen, or make a watchlist decision about one or more China A-share companies; the LLM rating is primary and the local rule grade is only a non-final baseline.
 ---
 
 # A-share research
 
 Produce an evidence-led **LLM research rating**, not personalized investment advice. Use the local database as the user's continuously maintained research library and public sources for current disclosures. State the as-of date for every important data category.
+
+## Mandatory Codex-first trigger
+
+- Any unqualified request to rate a stock or stock set means a Codex-first LLM rating using the active GPT-5.6 model.
+- The active Codex model is the rating agent. Do not substitute the local rule engine, a factor table, or a legacy LLM-comment endpoint for the LLM's judgment.
+- Do not run `rate_stocks.py` or refresh the rule baseline unless the user explicitly asks for a rule/quant/factor rating.
+- For a formal/system rating, use registered evidence packets, produce `llm-rating-v1`, validate it fail-closed, and import it into the immutable ledger. If any step cannot be completed, disclose the exact incomplete step before presenting the result.
+
+## Rating cadence
+
+- Refresh and audit evidence after every trading day without calling the rating model.
+- Run the standard Codex/GPT-5.6-sol rating during the weekend after the final trading day, normally using Friday's completed evidence.
+- Rerate between weekly runs only after a material earnings or announcement event, a repaired evidence gap, a sharp price move, or an entry, invalidation, or exit trigger.
+- Create a new immutable run for every rerating. Never update or delete the earlier prediction.
 
 ## Operating contract
 
@@ -16,12 +30,16 @@ Produce an evidence-led **LLM research rating**, not personalized investment adv
 
 ## Workflow
 
-1. Resolve the company and stock code. If the request is a screen, define the universe, period, metrics, and constraints before querying.
-2. Inspect local coverage before drawing conclusions. Query `stock_basic`, `daily_quote`, `financial_indicator`, `stock_rating`, `stock_news`, `stock_concept`, and the two capital-flow tables as relevant. Record latest trade date, latest report period, rating date, and missing fields.
-3. Use the repository MCP tools when the `a-stock-db` server is connected; otherwise make read-only SQLite queries against `a_stock.db`. Read `schema.sql` before writing unfamiliar SQL. Never modify the database during analysis unless the user explicitly asks to refresh data or ratings.
-4. For time-sensitive claims—price, market value, company announcements, earnings, policy, macro conditions, institutional actions, or news—search the web. Prefer primary sources: exchange disclosures, company filings/IR, CSRC and official statistics. Use reputable financial media only for context; cite the direct source links beside the claims.
-5. Reconcile conflicts explicitly. Do not silently mix dates, reporting scopes, units, adjusted/unadjusted prices, or different definitions of capital flow. Treat stale local data as historical context, not current fact.
-6. Separate facts from inference. Explain causal claims as hypotheses and give disconfirming evidence or what would change the view.
+1. Resolve the company codes and requested scope. Do not expand to the whole market unless the user explicitly asks.
+2. State the P0-05 milestone and metric advanced: normally P0-05B and structured LLM-rating coverage.
+3. Read or generate the strict as-of evidence packet. Inspect local coverage and record quote, financial, valuation, flow, news, rule-baseline dates, lineage, and missing fields.
+4. Use the repository MCP tools when the `a-stock-db` server is connected; otherwise make read-only SQLite queries against `a_stock.db`. Read `schema.sql` before writing unfamiliar SQL.
+5. For time-sensitive claims—price, market value, company announcements, earnings, policy, macro conditions, institutional actions, or news—search the web. Prefer primary sources and cite direct links and dates. If current public verification is unavailable, limit the claim and disclose it.
+6. The active Codex/GPT-5.6 model independently produces the primary rating without letting the rule grade determine the conclusion.
+7. Produce overall direction, 5/20/60-day forecasts, return ranges, confidence, thesis, bear case, catalysts, risks, entry condition, invalidation condition, exit condition, and evidence references.
+8. Reconcile conflicting dates and sources explicitly. Separate facts from inference and state what evidence would falsify the rating.
+9. Put the local `stock_rating` factor grade only in a final appendix labeled `规则基线（非最终评级）`.
+10. For a formal/system run, validate the complete `llm-rating-v1` payload and import it into the immutable ledger before claiming completion.
 
 ## Analysis standard
 
@@ -39,12 +57,13 @@ Use the relevant modules below; omit irrelevant ones rather than inventing cover
 
 Write in Chinese unless the user asks otherwise. Start with a one-paragraph conclusion that includes the research as-of date and confidence/data-quality qualifier. Then use concise sections:
 
-1. 大模型研究评级与置信度（facts vs. inference clearly marked）
-2. 大模型评级理由（business, financial, valuation, price, and risk evidence)
-3. 支撑逻辑与估值/走势（only applicable evidence)
-4. 催化剂、风险与反证条件
-5. 需跟踪事项（next results, announcements, prices, or data refreshes)
-6. 量化与数据附件（latest local factor grade, dates, missing fields, and sources)
+1. Codex 大模型主评级、总体方向与置信度
+2. 5/20/60 日方向、预期收益区间与各周期置信度
+3. 多头逻辑、反方观点和事实/推断边界
+4. 基本面、估值、走势和证据引用
+5. 催化剂、风险、入场条件、失效条件和退出条件
+6. 数据日期、缺失项、来源和后续跟踪事项
+7. 规则基线（非最终评级）
 
 For a stock screen, output the screening definition, query-date, ranked results, exclusions/missing data, and why the screen is not a recommendation.
 

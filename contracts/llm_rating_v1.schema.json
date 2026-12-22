@@ -1,0 +1,211 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://local/stockdata/contracts/llm_rating_v1.schema.json",
+  "title": "llm-rating-v1",
+  "description": "一个 LLM 代理（Claude Code / Codex）对同一时间截面统一证据包的一次独立评级运行的可见输出协议。一个文件只表示一个代理的一次独立运行；只保存可见结论与证据引用，不保存隐藏思维链。跨字段约束（scope_codes 与 analyses 代码集完全一致、forecasts 必须恰好 5/20/60、low<=high、禁止重复代码、空评级/零证据拒绝、所有数值必须有限、generated_at 可解析 ISO datetime 且不早于 evidence_as_of）由 src/astock/llm/protocol.py 的等价 fail-closed 校验强制；JSON Schema 无“有限数值”关键字，非有限数值（NaN/Infinity）拒绝以 Python 校验为准。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "run_key",
+    "agent_name",
+    "provider",
+    "model_name",
+    "model_version",
+    "prompt_version",
+    "evidence_as_of",
+    "generated_at",
+    "scope_codes",
+    "analyses"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "llm-rating-v1"
+    },
+    "run_key": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+    },
+    "agent_name": {
+      "enum": ["claude_code", "codex"]
+    },
+    "provider": {
+      "type": "string",
+      "minLength": 1
+    },
+    "model_name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "model_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "prompt_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "evidence_as_of": {
+      "type": "string",
+      "format": "date"
+    },
+    "generated_at": {
+      "type": "string",
+      "minLength": 1,
+      "format": "date-time"
+    },
+    "scope_codes": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^\\d{6}$"
+      }
+    },
+    "analyses": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/definitions/stockAnalysis"
+      }
+    }
+  },
+  "definitions": {
+    "stockAnalysis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "evidence_packet_sha256",
+        "overall_direction",
+        "thesis",
+        "bear_case",
+        "catalysts",
+        "risks",
+        "entry_condition",
+        "invalidation_condition",
+        "exit_condition",
+        "max_position_pct",
+        "forecasts",
+        "evidence_references"
+      ],
+      "properties": {
+        "code": {
+          "type": "string",
+          "pattern": "^\\d{6}$"
+        },
+        "evidence_packet_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "overall_direction": {
+          "enum": ["long", "watch", "avoid"]
+        },
+        "thesis": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "bear_case": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "catalysts": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        },
+        "risks": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        },
+        "entry_condition": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "invalidation_condition": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "exit_condition": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "max_position_pct": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "forecasts": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {
+            "$ref": "#/definitions/horizonForecast"
+          }
+        },
+        "evidence_references": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/definitions/evidenceReference"
+          }
+        }
+      }
+    },
+    "horizonForecast": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "horizon_days",
+        "direction",
+        "expected_return_low_pct",
+        "expected_return_high_pct",
+        "confidence"
+      ],
+      "properties": {
+        "horizon_days": {
+          "enum": [5, 20, 60]
+        },
+        "direction": {
+          "enum": ["up", "flat", "down"]
+        },
+        "expected_return_low_pct": {
+          "type": "number"
+        },
+        "expected_return_high_pct": {
+          "type": "number"
+        },
+        "confidence": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      }
+    },
+    "evidenceReference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["evidence_id", "claim"],
+      "properties": {
+        "evidence_id": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "claim": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        }
+      }
+    }
+  }
+}

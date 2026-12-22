@@ -11,7 +11,7 @@
     <string>focus_pool.py</string>
   </array>
   <key>WorkingDirectory</key>
-  <string>/Users/deyong/唐德勇/量化/stock_data</string>
+  <string>/Users/deyong/唐德勇/02_量化研究/stock_data</string>
   <key>StartCalendarInterval</key>
   <array>
     <dict><key>Weekday</key><integer>1</integer><key>Hour</key><integer>18</integer><key>Minute</key><integer>15</integer></dict>
@@ -25,8 +25,8 @@
   <key>ThrottleInterval</key>
   <integer>300</integer>
   <key>StandardOutPath</key>
-  <string>/Users/deyong/唐德勇/量化/stock_data/logs/focus_pool.launchd.out.log</string>
+  <string>/Users/deyong/唐德勇/02_量化研究/stock_data/logs/focus_pool.launchd.out.log</string>
   <key>StandardErrorPath</key>
-  <string>/Users/deyong/唐德勇/量化/stock_data/logs/focus_pool.launchd.err.log</string>
+  <string>/Users/deyong/唐德勇/02_量化研究/stock_data/logs/focus_pool.launchd.err.log</string>
 </dict>
 </plist>

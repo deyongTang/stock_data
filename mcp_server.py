@@ -28,10 +28,17 @@ import re
 
 from mcp.server.fastmcp import FastMCP
 
+from _compat import enable_src_package
+
+enable_src_package()
+
 from db import get_conn
 from rating import compute_ratings
 from rate_stocks import save_ratings
+from pathlib import Path
 from astock.config import schema_path
+from astock.sources.fuyao import export_gemini_brief
+from astock.sources.fuyao_prod import default_prod_db_path
 
 mcp = FastMCP("a-stock-db")
 
@@ -90,6 +97,12 @@ def get_stock_snapshot(code: str) -> dict:
         quote = conn.execute(
             "SELECT * FROM daily_quote WHERE code=? ORDER BY trade_date DESC LIMIT 1", (code,)
         ).fetchone()
+        quote_lineage = None
+        if quote:
+            quote_lineage = conn.execute(
+                "SELECT * FROM daily_quote_lineage WHERE code=? AND trade_date=?",
+                (code, quote["trade_date"]),
+            ).fetchone()
         fin = conn.execute(
             "SELECT * FROM financial_indicator WHERE code=? ORDER BY report_date DESC LIMIT 1", (code,)
         ).fetchone()
@@ -116,6 +129,7 @@ def get_stock_snapshot(code: str) -> dict:
     return {
         "basic": dict(basic),
         "latest_quote": dict(quote) if quote else None,
+        "latest_quote_lineage": dict(quote_lineage) if quote_lineage else None,
         "latest_financial": dict(fin) if fin else None,
         "latest_rating": dict(rating) if rating else None,
         "latest_capital_flow": (
@@ -173,6 +187,45 @@ def get_stock_news(code: str, limit: int = 10) -> list:
             (code, limit),
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+@mcp.tool()
+def get_stock_notices(code: str, limit: int = 10) -> list:
+    """获取某只股票最近的官方公告（source='同花顺公告'）"""
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT title, publish_time, source, url FROM stock_news "
+            "WHERE code=? AND source='同花顺公告' "
+            "ORDER BY publish_time DESC, id DESC LIMIT ?",
+            (code, limit),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+@mcp.tool()
+def get_gemini_brief(codes: str, as_of: str = "") -> str:
+    """按逗号分隔的股票代码生成供盘后分析直接读取的只读 Markdown 简报"""
+    code_list = [item.strip() for item in codes.split(",") if item.strip()]
+    if not code_list:
+        return "错误：codes 不能为空"
+    with get_conn() as conn:
+        return export_gemini_brief(conn, code_list, as_of=as_of.strip() or None)
+
+
+@mcp.tool()
+def get_prod_brief() -> str:
+    """读取最近一次通过生产数据质量门禁原子发布的股票分析报告（stock_analysis_report_YYYYMMDD.md）"""
+    prod_dir = Path(__file__).resolve().parent / "reports" / "prod"
+    reports = sorted(prod_dir.glob("stock_analysis_report_*.md"), key=lambda p: p.name, reverse=True)
+    if reports:
+        return reports[0].read_text(encoding="utf-8")
+    legacy_dated = sorted(prod_dir.glob("gemini_brief_*.md"), key=lambda p: p.name, reverse=True)
+    if legacy_dated:
+        return legacy_dated[0].read_text(encoding="utf-8")
+    legacy_path = prod_dir / "gemini_brief.md"
+    if legacy_path.is_file():
+        return legacy_path.read_text(encoding="utf-8")
+    return "尚未生成生产级股票分析报告（stock_analysis_report_YYYYMMDD.md），请先运行 python3 fuyao_prod_sync.py"
 
 
 @mcp.tool()

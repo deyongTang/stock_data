@@ -74,3 +74,13 @@ class MigrationRunnerTests(unittest.TestCase):
         self.assertEqual(sql.upper().count("CREATE TABLE IF NOT EXISTS"), 1)
         self.assertIn("DAILY_QUOTE_LINEAGE", sql.upper())
         self.assertNotIn("INSERT", sql.upper())
+
+    def test_project_0003_contains_only_financial_point_in_time_ddl(self):
+        sql = (Path(__file__).resolve().parents[2] / "migrations" / "0003_add_financial_point_in_time.sql").read_text(encoding="utf-8")
+        upper = sql.upper()
+        self.assertEqual(upper.count("CREATE TABLE IF NOT EXISTS"), 3)
+        self.assertIn("FINANCIAL_DISCLOSURE", upper)
+        self.assertIn("FINANCIAL_OBSERVATION", upper)
+        self.assertIn("RATING_FINANCIAL_INPUT", upper)
+        self.assertNotIn("INSERT INTO", upper)
+        self.assertNotIn("UPDATE ", upper)

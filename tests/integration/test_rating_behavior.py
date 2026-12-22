@@ -91,6 +91,41 @@ class RatingBehaviorTests(unittest.TestCase):
             copy_backup(db_path)
             apply(db_path, ROOT / "migrations")
 
+            from astock.financial.observations import (
+                estimate_disclosure_date,
+                observe_financial_values,
+                upsert_disclosure,
+            )
+            with sqlite_context(db_path) as conn:
+                latest = conn.execute(
+                    """SELECT f.* FROM financial_indicator f JOIN (
+                           SELECT code,MAX(report_date) report_date FROM financial_indicator GROUP BY code
+                       ) x USING(code,report_date) ORDER BY f.code"""
+                ).fetchall()
+                for row in latest:
+                    disclosure_date = estimate_disclosure_date(row["report_date"])
+                    self.assertIsNotNone(disclosure_date)
+                    upsert_disclosure(
+                        conn,
+                        code=row["code"],
+                        report_date=row["report_date"],
+                        disclosure_date=disclosure_date,
+                        date_quality="estimated_deadline",
+                        date_source="deterministic_test_fixture",
+                        observed_at="2026-06-01 12:00:00",
+                    )
+                    observe_financial_values(
+                        conn,
+                        code=row["code"],
+                        report_date=row["report_date"],
+                        values={
+                            field: row[field]
+                            for field in ("revenue", "net_profit", "eps", "roe", "debt_ratio", "gross_margin")
+                        },
+                        data_source="deterministic_test_fixture",
+                        observed_at="2026-06-01 12:00:00",
+                    )
+
             original_get_conn = engine.get_conn
             engine.get_conn = lambda: sqlite_context(db_path)
             try:
