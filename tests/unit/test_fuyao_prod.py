@@ -288,6 +288,22 @@ class FuyaoProdTests(unittest.TestCase):
                     },
                 )
 
+            if url.endswith("/api/a-share/auction/snapshot"):
+                return FakeResponse(
+                    200,
+                    {
+                        "code": 0,
+                        "message": "success",
+                        "data": {
+                            "timestamp": snap_ms,
+                            "item": [
+                                {"thscode": "688825.SH", "float_market_cap": 1500e8, "last_price": 52.5},
+                                {"thscode": "601225.SH", "float_market_cap": 2800e8, "last_price": 52.5},
+                            ],
+                        },
+                    },
+                )
+
             if url.endswith("/api/a-share/financials/income-statements-batch"):
                 batch = params["thscodes"].split(",")
                 return FakeResponse(
@@ -1059,7 +1075,7 @@ class FuyaoProdTests(unittest.TestCase):
         self.assertIn("MA250", md_text)
         self.assertIn("52周区间 [", md_text)
         self.assertIn("近 6 期三大财报核心质量指标", md_text)
-        self.assertIn("分红支付", md_text)
+        self.assertIn("分红及付息支付", md_text)
         coal = next(s for s in payload["stocks"] if s["basic"]["code"] == "601225")
         self.assertEqual(len(coal["financials"]), 8)
         self.assertIsNotNone(coal["returns"]["ma250"])
@@ -1081,6 +1097,366 @@ class FuyaoProdTests(unittest.TestCase):
 
         # Non-blocking warnings include missing interpreted notices for 601225
         self.assertTrue(any("暂无含结构化解读的官方公告" in w for w in pub["warnings"]))
+
+    def test_v2_schema_migration_and_auction_snapshot_fallback(self):
+        # Create legacy DB missing float_market_cap and roe_deduct_weighted
+        legacy_db = Path(self.tmp.name) / "legacy_v1.db"
+        c = sqlite3.connect(legacy_db)
+        c.execute("PRAGMA foreign_keys=ON")
+        c.executescript(
+            """
+            CREATE TABLE fuyao_stock_basic (
+                code TEXT PRIMARY KEY, thscode TEXT UNIQUE NOT NULL, name TEXT NOT NULL,
+                market TEXT, industry_code TEXT, industry_name TEXT, list_date TEXT, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE fuyao_valuation_snapshot (
+                code TEXT NOT NULL, trade_date TEXT NOT NULL, quote_time TEXT, close REAL,
+                pe_ttm REAL, pe_mrq REAL, pb_mrq REAL, ps_ttm REAL, pcf_ttm REAL, fetched_at TEXT NOT NULL,
+                PRIMARY KEY (code, trade_date), FOREIGN KEY (code) REFERENCES fuyao_stock_basic(code)
+            );
+            CREATE TABLE fuyao_financial_statement (
+                code TEXT NOT NULL, report_date TEXT NOT NULL, disclosure_date TEXT,
+                fiscal_year INTEGER, fiscal_period TEXT, operating_income REAL,
+                operating_costs REAL, rd_expenses REAL, operating_profit REAL,
+                net_profit REAL, parent_net_profit REAL, basic_eps REAL,
+                assets_total REAL, total_current_assets REAL, cash REAL, accounts_receivable REAL,
+                total_debt REAL, holder_equity_total REAL, act_cash_flow_net REAL,
+                invest_cash_flow_net REAL, financing_cash_flow_net REAL, capex_cash REAL,
+                dividends_paid_cash REAL, roe_weighted REAL, gross_margin REAL, net_margin REAL,
+                debt_ratio REAL, revenue_yoy REAL, net_profit_yoy REAL, current_ratio REAL,
+                fetched_at TEXT NOT NULL,
+                PRIMARY KEY (code, report_date), FOREIGN KEY (code) REFERENCES fuyao_stock_basic(code)
+            );
+            INSERT INTO fuyao_stock_basic (code, thscode, name, updated_at) VALUES ('601225', '601225.SH', '陕西煤业', '2026-12-22 15:00:00');
+            INSERT INTO fuyao_valuation_snapshot VALUES ('601225', '2026-12-22', '20261222150000', 29.3, 13.45, 12.48, 2.64, 1.74, 5.86, '2026-12-22 15:00:00');
+            INSERT INTO fuyao_financial_statement (code, report_date, operating_income, roe_weighted, fetched_at) VALUES ('601225', '2026-09-30', 1227.66e8, 16.7, '2026-12-22 15:00:00');
+            """
+        )
+        c.commit()
+        c.close()
+
+        # Upgrade via init_prod_db twice (idempotent)
+        upgraded = init_prod_db(legacy_db)
+        try:
+            v_cols = {r[1] for r in upgraded.execute("PRAGMA table_info(fuyao_valuation_snapshot)").fetchall()}
+            f_cols = {r[1] for r in upgraded.execute("PRAGMA table_info(fuyao_financial_statement)").fetchall()}
+            self.assertIn("float_market_cap", v_cols)
+            self.assertIn("roe_deduct_weighted", f_cols)
+            # Existing data preserved losslessly
+            old_v = upgraded.execute("SELECT pe_ttm, float_market_cap FROM fuyao_valuation_snapshot WHERE code='601225'").fetchone()
+            self.assertAlmostEqual(old_v["pe_ttm"], 13.45)
+            self.assertIsNone(old_v["float_market_cap"])
+            old_f = upgraded.execute("SELECT roe_weighted, roe_deduct_weighted FROM fuyao_financial_statement WHERE code='601225'").fetchone()
+            self.assertAlmostEqual(old_f["roe_weighted"], 16.7)
+            self.assertIsNone(old_f["roe_deduct_weighted"])
+
+            # Verify sync_prod_valuations gracefully degrades on auction/snapshot 3002
+            snap_ms = date_to_ms("2026-12-23") + 15 * 3600 * 1000
+            def handler_3002(url, params, headers):
+                if url.endswith("/api/a-share/valuations/snapshot"):
+                    return FakeResponse(200, {"code": 0, "message": "success", "data": {
+                        "timestamp": snap_ms, "item": [{"thscode": "601225.SH", "pe_ttm": 13.5, "pb_mrq": 2.65}],
+                    }})
+                if url.endswith("/api/a-share/prices/snapshot"):
+                    return FakeResponse(200, {"code": 0, "message": "success", "data": {
+                        "timestamp": snap_ms, "item": [{"thscode": "601225.SH", "last_price": 29.5}],
+                    }})
+                if url.endswith("/api/a-share/auction/snapshot"):
+                    return FakeResponse(200, {"code": 3002, "message": "no data", "data": None})
+                raise AssertionError(f"Unexpected URL: {url}")
+
+            client_degrade = FuyaoClient("test-key", session=FakeSession(handler_3002), sleep_fn=lambda _: None)
+            with upgraded:
+                res = sync_prod_valuations(upgraded, client_degrade, ["601225"])
+            self.assertEqual(res["rows"], 1)
+            row_d = upgraded.execute(
+                "SELECT pe_ttm, float_market_cap FROM fuyao_valuation_snapshot WHERE code='601225' AND trade_date='2026-12-23'"
+            ).fetchone()
+            self.assertAlmostEqual(row_d["pe_ttm"], 13.5)
+            self.assertIsNone(row_d["float_market_cap"])
+
+            # Verify auction/snapshot populates float_market_cap and COALESCE preserves it
+            def handler_ok(url, params, headers):
+                if url.endswith("/api/a-share/auction/snapshot"):
+                    return FakeResponse(200, {"code": 0, "message": "success", "data": {
+                        "timestamp": snap_ms, "item": [{"thscode": "601225.SH", "float_market_cap": 2860e8}],
+                    }})
+                return handler_3002(url, params, headers)
+
+            client_ok = FuyaoClient("test-key", session=FakeSession(handler_ok), sleep_fn=lambda _: None)
+            with upgraded:
+                sync_prod_valuations(upgraded, client_ok, ["601225"])
+            row_ok = upgraded.execute(
+                "SELECT float_market_cap FROM fuyao_valuation_snapshot WHERE code='601225' AND trade_date='2026-12-23'"
+            ).fetchone()
+            self.assertAlmostEqual(row_ok["float_market_cap"], 2860e8)
+
+            # Second sync_prod_valuations with 3002 must not wipe existing float_market_cap
+            with upgraded:
+                sync_prod_valuations(upgraded, client_degrade, ["601225"])
+            row_kept = upgraded.execute(
+                "SELECT float_market_cap FROM fuyao_valuation_snapshot WHERE code='601225' AND trade_date='2026-12-23'"
+            ).fetchone()
+            self.assertAlmostEqual(row_kept["float_market_cap"], 2860e8)
+
+            # Verify sync_prod_financials only keeps roe_deduct_weighted for 06-30/12-31 and scrubs dirty Q1/Q3 to NULL
+            upgraded.execute(
+                "UPDATE fuyao_financial_statement SET roe_deduct_weighted=9.41 WHERE code='601225' AND report_date='2026-09-30'"
+            )
+            upgraded.commit()
+            period_items = [
+                (date_to_ms("2026-09-30"), "2026-3", "9.41", 190e8, 170e8),
+                (date_to_ms("2026-06-30"), "2026-2", "9.41", 130e8, 112e8),
+                (date_to_ms("2026-03-31"), "2026-1", "16.36", 55e8, 42e8),
+                (date_to_ms("2025-12-31"), "2025-4", "16.36", 220e8, 168e8),
+            ]
+            roe_by_report = {rep: val for _, rep, val, _, _ in period_items}
+            def fin_handler(url, params, headers):
+                if url.endswith("/api/a-share/financials/income-statements-batch"):
+                    return FakeResponse(200, {"code": 0, "message": "success", "data": {"item": [
+                        {"thscode": "601225.SH", "item": [
+                            {"period_end_ms": pms, "report_date_ms": pms, "net_profit": npv, "parent_holder_net_profit": pnp}
+                            for pms, _, _, npv, pnp in period_items
+                        ]}
+                    ]}})
+                if url.endswith("/api/a-share/financials/balance-sheets-batch") or url.endswith("/api/a-share/financials/cash-flow-statements-batch"):
+                    return FakeResponse(200, {"code": 0, "message": "success", "data": {"item": []}})
+                if url.endswith("/api/a-share/financials/indicators"):
+                    rep = params.get("report")
+                    return FakeResponse(200, {"code": 0, "message": "success", "data": {"abilities": [
+                        {"ability": "profitability", "indicators": [
+                            {"index_id": "index_weighted_avg_roe", "value": "16.70"},
+                            {"index_id": "index_deduct_weighted_avg_roe", "value": roe_by_report[rep]},
+                        ]}
+                    ]}})
+                raise AssertionError(f"Unexpected URL: {url}")
+
+            client_fin = FuyaoClient("test-key", session=FakeSession(fin_handler), sleep_fn=lambda _: None)
+            with upgraded:
+                sync_prod_financials(upgraded, client_fin, ["601225"], limit=4)
+            deduct_map = {
+                r["report_date"]: r["roe_deduct_weighted"]
+                for r in upgraded.execute(
+                    "SELECT report_date, roe_deduct_weighted FROM fuyao_financial_statement WHERE code='601225'"
+                ).fetchall()
+            }
+            self.assertIsNone(deduct_map["2026-09-30"])
+            self.assertIsNone(deduct_map["2026-03-31"])
+            self.assertAlmostEqual(deduct_map["2026-06-30"], 9.41)
+            self.assertAlmostEqual(deduct_map["2025-12-31"], 16.36)
+            fin_q3 = upgraded.execute(
+                "SELECT net_profit FROM fuyao_financial_statement WHERE code='601225' AND report_date='2026-09-30'"
+            ).fetchone()
+            self.assertAlmostEqual(fin_q3["net_profit"], 190e8)
+        finally:
+            upgraded.close()
+
+        # Idempotent re-open
+        upgraded2 = init_prod_db(legacy_db)
+        upgraded2.close()
+
+    def test_v2_brief_risk_matrix_quarterly_yoy_dividends_and_labels(self):
+        from datetime import date, timedelta
+
+        codes = ["688825", "688981", "601225"]
+        as_of = "2026-12-23"
+        now = "2026-12-23 16:00:00"
+        self.conn.executemany(
+            "INSERT INTO fuyao_stock_basic (code, thscode, name, market, industry_code, industry_name, list_date, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("688825", "688825.SH", "长鑫科技", "上交所", "881121.TI", "半导体", "2026-07-27", now),
+                ("688981", "688981.SH", "中芯国际", "上交所", "881121.TI", "半导体", "2020-07-16", now),
+                ("601225", "601225.SH", "陕西煤业", "上交所", "881105.TI", "煤炭开采", "2014-01-28", now),
+            ],
+        )
+
+        # Seed 25 aligned trading days: 688825 & 688981 highly correlated (~0.99+), 601225 uncorrelated
+        base_d = date(2026, 11, 29)
+        moves_a = [0.02, -0.015, 0.03, -0.025, 0.01, -0.03, 0.025, -0.01, 0.04, -0.02,
+                   0.015, -0.035, 0.02, -0.01, 0.03, -0.02, 0.01, -0.025, 0.035, -0.015,
+                   0.02, -0.01, 0.025, -0.02]
+        moves_c = [0.01, 0.005, -0.008, -0.012, 0.015, 0.003, -0.004, 0.007, -0.011, 0.009,
+                   -0.002, 0.006, 0.01, -0.005, -0.009, 0.008, 0.004, 0.012, -0.007, -0.003,
+                   0.006, 0.002, -0.005, 0.01]
+        p_a, p_b, p_c = 40.0, 100.0, 28.0
+        for idx in range(25):
+            d_str = (base_d + timedelta(days=idx)).isoformat()
+            if idx > 0:
+                ma = moves_a[idx - 1]
+                mb = ma * 0.9 + (0.002 if idx % 2 == 0 else -0.002)
+                mc = moves_c[idx - 1]
+                p_a = round(p_a * (1 + ma), 4)
+                p_b = round(p_b * (1 + mb), 4)
+                p_c = round(p_c * (1 + mc), 4)
+            for code, pr, amt in (("688825", p_a, 100e8), ("688981", p_b, 40e8), ("601225", p_c, 8e8)):
+                self.conn.execute(
+                    """
+                    INSERT INTO fuyao_daily_quote (
+                        code, trade_date, open, close, high, low,
+                        volume_shares, volume_lots, amount_yuan,
+                        change, pct_change, amplitude, adjust, fetched_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (code, d_str, pr, pr, pr * 1.01, pr * 0.99, 1e6, 1e4, amt, 0.0, 0.0, 2.0, "forward", now),
+                )
+
+        # Benchmarks
+        for b_ths, b_name in DEFAULT_BENCHMARKS:
+            self.conn.execute(
+                "INSERT INTO fuyao_index_quote (thscode, index_name, trade_date, open, close, high, low, volume, amount_yuan, pct_change, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (b_ths, b_name, as_of, 4000.0, 4010.0, 4020.0, 3990.0, 1e8, 2e11, 0.25, now),
+            )
+
+        # Valuations: 688825 low float (<20%), 688981 normal (>20%), 601225 normal
+        # 688825 TTM parent NP = 1500e8 (2026Q3) + 20e8 (2025FY) - (-50e8) (2025Q3) = 1570e8; PE=10 -> implied mcap=15700e8; float=2000e8 -> 12.74% (<20%!)
+        self.conn.executemany(
+            "INSERT INTO fuyao_valuation_snapshot (code, trade_date, quote_time, close, pe_ttm, pe_mrq, pb_mrq, ps_ttm, pcf_ttm, float_market_cap, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("688825", as_of, "20261223150000", p_a, 10.0, 10.0, 8.0, 5.0, 6.0, 2000e8, now),
+                ("688981", as_of, "20261223150000", p_b, 100.0, 90.0, 5.0, 8.0, 20.0, 3000e8, now),
+                ("601225", as_of, "20261223150000", p_c, 13.0, 12.0, 2.5, 1.7, 5.8, 2800e8, now),
+            ],
+        )
+
+        # Financials for 688825: prior-year loss -> 扭亏为盈, pre_ipo disclosure label
+        self.conn.executemany(
+            """
+            INSERT INTO fuyao_financial_statement (
+                code, report_date, disclosure_date, fiscal_year, fiscal_period,
+                operating_income, net_profit, parent_net_profit, basic_eps,
+                act_cash_flow_net, capex_cash, dividends_paid_cash,
+                roe_weighted, roe_deduct_weighted, net_profit_yoy, fetched_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                ("688825", "2026-09-30", "2026-10-31", 2026, "Q3", 2700e8, 1600e8, 1500e8, 5.0, 2500e8, 350e8, 20e8, 95.0, 90.0, 2600.77, now),
+                ("688825", "2026-06-30", "2026-08-29", 2026, "Q2", 1500e8, 800e8, 780e8, 2.6, 1300e8, 200e8, 12e8, 80.0, 75.0, 3400.0, now),
+                ("688825", "2026-03-31", "2026-07-09", 2026, "Q1", 500e8, 260e8, 250e8, 0.8, 420e8, 90e8, 5e8, 35.0, 30.0, 1600.0, now),
+                ("688825", "2025-12-31", "2026-07-09", 2025, "Q4", 600e8, 25e8, 20e8, 0.1, 360e8, 490e8, 30e8, 3.8, 2.1, 120.0, now),
+                ("688825", "2025-09-30", "2026-10-31", 2025, "Q3", 320e8, -40e8, -50e8, -0.2, 130e8, 360e8, 23e8, None, None, None, now),
+            ],
+        )
+
+        # Financials for 601225: Q3 attribution drop >5pct (Q2 parent ratio 80%, Q3 merged +100e8 but parent +30e8 -> Q3 ratio drops to 63.33%!)
+        self.conn.executemany(
+            """
+            INSERT INTO fuyao_financial_statement (
+                code, report_date, disclosure_date, fiscal_year, fiscal_period,
+                operating_income, net_profit, parent_net_profit, basic_eps,
+                act_cash_flow_net, capex_cash, dividends_paid_cash,
+                roe_weighted, roe_deduct_weighted, net_profit_yoy, fetched_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                ("601225", "2026-09-30", "2026-10-28", 2026, "Q3", 1200e8, 300e8, 190e8, 1.9, 400e8, 110e8, 90e8, 16.0, 9.41, 30.0, now),
+                ("601225", "2026-06-30", "2026-08-28", 2026, "Q2", 800e8, 200e8, 160e8, 1.6, 200e8, 70e8, 80e8, 11.0, 6.20, 40.0, now),
+                ("601225", "2026-03-31", "2026-04-25", 2026, "Q1", 400e8, 100e8, 80e8, 0.8, 100e8, 30e8, 1e8, 4.2, 3.80, -10.0, now),
+                ("601225", "2025-12-31", "2026-04-25", 2025, "Q4", 1500e8, 220e8, 180e8, 2.0, 350e8, 170e8, 200e8, 17.8, 16.5, -20.0, now),
+                # comparative disclosure (>180d after list_date 2014-01-28)
+                ("601225", "2025-09-30", "2026-10-28", 2025, "Q3", 1100e8, 180e8, 146e8, 1.5, 280e8, 100e8, 170e8, 13.7, 12.1, -25.0, now),
+            ],
+        )
+
+        # Financials for 688981 minimal
+        self.conn.execute(
+            "INSERT INTO fuyao_financial_statement (code, report_date, disclosure_date, fiscal_year, fiscal_period, operating_income, net_profit, parent_net_profit, basic_eps, act_cash_flow_net, capex_cash, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("688981", "2026-09-30", "2026-11-13", 2026, "Q3", 600e8, 80e8, 70e8, 0.9, 280e8, 290e8, now),
+        )
+
+        # Historical dividends for 601225 (FY2025 payout window [2025-07-01, 2026-06-30] = 0.039 + 0.909 = 0.948; EPS=2.0 -> 47.4%)
+        self.conn.executemany(
+            "INSERT INTO fuyao_corporate_action (code, ex_date, dividend_per_share, per_share_bonus, fetched_at) VALUES (?, ?, ?, ?, ?)",
+            [
+                ("601225", "2026-10-22", 0.058, 0.0, now),
+                ("601225", "2026-06-25", 0.909, 0.0, now),
+                ("601225", "2025-09-26", 0.039, 0.0, now),
+                ("601225", "2025-06-25", 1.136, 0.0, now),
+                ("601225", "2024-10-23", 0.109, 0.0, now),
+                ("601225", "2024-06-28", 1.315, 0.0, now),
+            ],
+        )
+
+        # Notice with interpretation text to verify boundary prefix
+        self.conn.execute(
+            "INSERT INTO fuyao_notice (seq, code, title, notice_date, notice_type, interpretation_text, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("n-v2-1", "601225", "陕西煤业：11月运营数据公告", "2026-12-05", "MONTHLY_REPORT", "当前PE 12.50倍，煤炭销量平稳。", now),
+        )
+        self.conn.commit()
+
+        pub = publish_prod_brief(self.conn, codes, DEFAULT_BENCHMARKS, self.out_dir)
+        md_text = Path(pub["md_path"]).read_text(encoding="utf-8")
+        payload = json.loads(Path(pub["json_path"]).read_text(encoding="utf-8"))
+
+        # Schema version & headings
+        self.assertEqual(payload["schema_version"], "fuyao-prod-brief-v2")
+        self.assertIn("# 生产级盘后投研数据底稿 v2（同花顺扶摇单一权威源）", md_text)
+        self.assertIn("## 二、监控池组合风险与相关性矩阵", md_text)
+        self.assertIn("## 三、个股权威事实档案", md_text)
+
+        # Portfolio risk & high-correlation warning
+        high_pairs = payload["portfolio_risk"]["high_corr_pairs"]
+        self.assertEqual(len(high_pairs), 1)
+        self.assertEqual(high_pairs[0]["code_a"], "688825")
+        self.assertEqual(high_pairs[0]["code_b"], "688981")
+        self.assertGreaterEqual(high_pairs[0]["corr_20d"], 0.70)
+        self.assertIn("**高相关警告**：长鑫科技 与 中芯国际", md_text)
+
+        # Valuation float cap, turnover, low-float warning on 688825
+        s_cx = next(s for s in payload["stocks"] if s["basic"]["code"] == "688825")
+        self.assertAlmostEqual(s_cx["valuation"]["float_market_cap"], 2000e8)
+        self.assertAlmostEqual(s_cx["valuation"]["turnover_est_pct"], 5.0, places=2)
+        self.assertLess(s_cx["valuation"]["implied_float_ratio_pct"], 20.0)
+        self.assertIn("低流通盘提示", md_text)
+
+        # Prior-year loss correction (no +2600.77%!) & pre_ipo / comparative labels
+        self.assertNotIn("+2600.77%", md_text)
+        self.assertIn("扭亏为盈", md_text)
+        self.assertIn("招股期(2026-10-31)", md_text)
+        self.assertIn("比较期(2026-10-28)", md_text)
+        self.assertIn("分红及付息支付", md_text)
+        self.assertIn("自由现金流 = 经营现金流净额 − 购建长期资产付现", md_text)
+
+        # Single-quarter decomposition & attribution drop alert for 601225
+        s_coal = next(s for s in payload["stocks"] if s["basic"]["code"] == "601225")
+        q_list = s_coal["quarterly_financials"]
+        self.assertEqual(q_list[0]["label"], "2026Q3")
+        self.assertAlmostEqual(q_list[0]["operating_income"], 400e8)
+        self.assertAlmostEqual(q_list[0]["net_profit"], 100e8)
+        self.assertAlmostEqual(q_list[0]["parent_net_profit"], 30e8)
+        self.assertAlmostEqual(q_list[0]["minority_net_profit"], 70e8)
+        self.assertAlmostEqual(q_list[0]["parent_ratio_pct"], 30.0)
+        self.assertAlmostEqual(q_list[0]["fcf_balance"], 160e8)  # (400-200) - (110-70)
+        # Q2 had net_profit=100, parent=80 (80%); Q3 has net_profit=100 (merged_inc=0) -> adjust Q3?
+        # Here 601225 Q2 parent ratio=80%, Q3 parent ratio=30% (merged_inc=0, so no alert for 601225 because merged_inc must be > 0).
+        self.assertNotIn("2026Q3 归母占比由 80.00%", md_text)
+
+        # Dividend annual history & last FY payout ratio
+        self.assertEqual(len(s_coal["dividends"]["annual_history"]), 3)
+        self.assertTrue(s_coal["dividends"]["annual_history"][0]["partial"])
+        self.assertAlmostEqual(s_coal["dividends"]["last_fiscal_year_payout"]["dps"], 0.948, places=3)
+        self.assertAlmostEqual(s_coal["dividends"]["last_fiscal_year_payout"]["payout_ratio_pct"], 47.4, places=1)
+        self.assertIn("上一财年(2025)估算分红率 **47.4%**", md_text)
+
+        # Notice summary boundary prefix
+        self.assertIn("上游官方摘要（历史时点，价格与估值以当日快照及一手报价为准）：当前PE 12.50倍", md_text)
+
+        # Defense-in-depth: Q1/Q3 roe_deduct_weighted forced to None / — even if DB holds stale values
+        coal_fin_map = {f["report_date"]: f["roe_deduct_weighted"] for f in s_coal["financials"]}
+        self.assertIsNone(coal_fin_map["2026-09-30"])
+        self.assertIsNone(coal_fin_map["2026-03-31"])
+        self.assertAlmostEqual(coal_fin_map["2026-06-30"], 6.20)
+        self.assertAlmostEqual(coal_fin_map["2025-12-31"], 16.50)
+        self.assertNotIn("| 9.41% |", md_text)
+        self.assertIn("扣非ROE仅在半年报(06-30)/年报(12-31)披露，扶摇在Q1/Q3静默沿用上期值，本底稿已拦截置为—。", md_text)
+
+        # Now bump 601225 Q3 cumulative net_profit to 350e8 (Q3 merged=150e8 > Q2 100e8, parent=30e8 -> ratio=20% < 80%) to verify attribution alert triggers!
+        self.conn.execute(
+            "UPDATE fuyao_financial_statement SET net_profit=350e8 WHERE code='601225' AND report_date='2026-09-30'"
+        )
+        self.conn.commit()
+        pub2 = publish_prod_brief(self.conn, codes, DEFAULT_BENCHMARKS, self.out_dir)
+        md_text2 = Path(pub2["md_path"]).read_text(encoding="utf-8")
+        self.assertIn("> **利润归属提示**：2026Q3 归母占比由 80.00% 降至 20.00%，单季新增合并净利中归母占比 -100.00%。", md_text2)
 
 
 if __name__ == "__main__":

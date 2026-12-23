@@ -72,9 +72,10 @@ CREATE TABLE IF NOT EXISTS fuyao_valuation_snapshot (
     pe_ttm     REAL,
     pe_mrq     REAL,
     pb_mrq     REAL,
-    ps_ttm     REAL,
-    pcf_ttm    REAL,
-    fetched_at TEXT NOT NULL,
+    ps_ttm           REAL,
+    pcf_ttm          REAL,
+    float_market_cap REAL,
+    fetched_at       TEXT NOT NULL,
     PRIMARY KEY (code, trade_date),
     FOREIGN KEY (code) REFERENCES fuyao_stock_basic(code)
 );
@@ -105,6 +106,7 @@ CREATE TABLE IF NOT EXISTS fuyao_financial_statement (
     capex_cash           REAL,
     dividends_paid_cash  REAL,
     roe_weighted         REAL,
+    roe_deduct_weighted  REAL,
     gross_margin         REAL,
     net_margin           REAL,
     debt_ratio           REAL,

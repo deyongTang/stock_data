@@ -72,6 +72,13 @@ def default_prod_db_path() -> Path:
     return Path(__file__).resolve().parents[3] / "var" / "fuyao_prod.db"
 
 
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, col_type: str) -> None:
+    """无损幂等添加缺失列，支持平滑升级既有洁净生产库。"""
+    existing = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in existing:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")
+
+
 def init_prod_db(db_path: Path, schema_path: Path | None = None) -> sqlite3.Connection:
     """初始化并返回启用外键与 WAL 的洁净生产库连接。"""
     schema_file = schema_path or default_prod_schema_path()
@@ -81,6 +88,8 @@ def init_prod_db(db_path: Path, schema_path: Path | None = None) -> sqlite3.Conn
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(schema_file.read_text(encoding="utf-8"))
+    _ensure_column(conn, "fuyao_valuation_snapshot", "float_market_cap", "REAL")
+    _ensure_column(conn, "fuyao_financial_statement", "roe_deduct_weighted", "REAL")
     return conn
 
 
@@ -801,6 +810,7 @@ def sync_prod_valuations(
     now = now_local()
     val_map: dict[str, dict] = {}
     price_map: dict[str, dict] = {}
+    auction_map: dict[str, dict] = {}
     val_ts = price_ts = None
 
     for batch in chunked(thscodes, 100):
@@ -818,6 +828,18 @@ def sync_prod_valuations(
             if isinstance(item, dict) and item.get("thscode"):
                 price_map[str(item["thscode"]).upper()] = item
 
+        try:
+            a_data = client.get(
+                "/api/a-share/auction/snapshot",
+                params={"thscodes": ",".join(batch), "stage": "final"},
+            )
+            for item in a_data.get("item") or []:
+                if isinstance(item, dict) and item.get("thscode"):
+                    auction_map[str(item["thscode"]).upper()] = item
+        except FuyaoApiError as exc:
+            if exc.code not in (3001, 3002, 3004):
+                raise
+
     ref_ts = price_ts or val_ts
     written = 0
     if ref_ts is None:
@@ -832,12 +854,13 @@ def sync_prod_valuations(
             continue
         code = from_thscode(ths)
         p = price_map.get(ths) or {}
+        a = auction_map.get(ths) or {}
         conn.execute(
             """
             INSERT INTO fuyao_valuation_snapshot (
                 code, trade_date, quote_time, close,
-                pe_ttm, pe_mrq, pb_mrq, ps_ttm, pcf_ttm, fetched_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                pe_ttm, pe_mrq, pb_mrq, ps_ttm, pcf_ttm, float_market_cap, fetched_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(code, trade_date) DO UPDATE SET
                 quote_time=excluded.quote_time,
                 close=COALESCE(excluded.close, fuyao_valuation_snapshot.close),
@@ -846,6 +869,7 @@ def sync_prod_valuations(
                 pb_mrq=excluded.pb_mrq,
                 ps_ttm=excluded.ps_ttm,
                 pcf_ttm=excluded.pcf_ttm,
+                float_market_cap=COALESCE(excluded.float_market_cap, fuyao_valuation_snapshot.float_market_cap),
                 fetched_at=excluded.fetched_at
             """,
             (
@@ -858,6 +882,7 @@ def sync_prod_valuations(
                 _to_float_or_none(v.get("pb_mrq")),
                 _to_float_or_none(v.get("ps_ttm")),
                 _to_float_or_none(v.get("pcf_ttm")),
+                _to_float_or_none(a.get("float_market_cap")),
                 now,
             ),
         )
@@ -908,6 +933,7 @@ def sync_prod_financials(
                 "capex_cash": None,
                 "dividends_paid_cash": None,
                 "roe_weighted": None,
+                "roe_deduct_weighted": None,
                 "gross_margin": None,
                 "net_margin": None,
                 "debt_ratio": None,
@@ -994,6 +1020,11 @@ def sync_prod_financials(
                 )
                 ind_map = _extract_indicator_map(ind_data)
                 rec["roe_weighted"] = ind_map.get("index_weighted_avg_roe")
+                # 扶摇上游在 Q1(03-31)/Q3(09-30) 会静默沿用上一半年度/年度扣非 ROE，仅半年报与年报可信
+                if report_date.endswith(("-06-30", "-12-31")):
+                    rec["roe_deduct_weighted"] = ind_map.get("index_deduct_weighted_avg_roe")
+                else:
+                    rec["roe_deduct_weighted"] = None
                 rec["gross_margin"] = ind_map.get("sale_gross_margin")
                 rec["net_margin"] = ind_map.get("sale_net_interest_ratio")
                 rec["debt_ratio"] = ind_map.get("assets_debt_ratio")
@@ -1023,7 +1054,7 @@ def sync_prod_financials(
                 total_debt, holder_equity_total,
                 act_cash_flow_net, invest_cash_flow_net, financing_cash_flow_net,
                 capex_cash, dividends_paid_cash,
-                roe_weighted, gross_margin, net_margin, debt_ratio,
+                roe_weighted, roe_deduct_weighted, gross_margin, net_margin, debt_ratio,
                 revenue_yoy, net_profit_yoy, current_ratio, fetched_at
             ) VALUES (
                 ?, ?, ?, ?, ?,
@@ -1033,7 +1064,7 @@ def sync_prod_financials(
                 ?, ?,
                 ?, ?, ?,
                 ?, ?,
-                ?, ?, ?, ?,
+                ?, ?, ?, ?, ?,
                 ?, ?, ?, ?
             )
             ON CONFLICT(code, report_date) DO UPDATE SET
@@ -1059,6 +1090,11 @@ def sync_prod_financials(
                 capex_cash=COALESCE(excluded.capex_cash, fuyao_financial_statement.capex_cash),
                 dividends_paid_cash=COALESCE(excluded.dividends_paid_cash, fuyao_financial_statement.dividends_paid_cash),
                 roe_weighted=COALESCE(excluded.roe_weighted, fuyao_financial_statement.roe_weighted),
+                roe_deduct_weighted=CASE
+                    WHEN excluded.report_date LIKE '%-06-30' OR excluded.report_date LIKE '%-12-31'
+                        THEN COALESCE(excluded.roe_deduct_weighted, fuyao_financial_statement.roe_deduct_weighted)
+                    ELSE NULL
+                END,
                 gross_margin=COALESCE(excluded.gross_margin, fuyao_financial_statement.gross_margin),
                 net_margin=COALESCE(excluded.net_margin, fuyao_financial_statement.net_margin),
                 debt_ratio=COALESCE(excluded.debt_ratio, fuyao_financial_statement.debt_ratio),
@@ -1075,7 +1111,7 @@ def sync_prod_financials(
                 rec["total_debt"], rec["holder_equity_total"],
                 rec["act_cash_flow_net"], rec["invest_cash_flow_net"], rec["financing_cash_flow_net"],
                 rec["capex_cash"], rec["dividends_paid_cash"],
-                rec["roe_weighted"], rec["gross_margin"], rec["net_margin"], rec["debt_ratio"],
+                rec["roe_weighted"], rec["roe_deduct_weighted"], rec["gross_margin"], rec["net_margin"], rec["debt_ratio"],
                 rec["revenue_yoy"], rec["net_profit_yoy"], rec["current_ratio"], now,
             ),
         )
@@ -1405,16 +1441,234 @@ def _excess(stock_ret: float | None, bench_ret: float | None) -> float | None:
     return stock_ret - bench_ret
 
 
+def _sample_std_pct(values: list[float]) -> float | None:
+    if len(values) < 2:
+        return None
+    mean = sum(values) / float(len(values))
+    var = sum((x - mean) ** 2 for x in values) / float(len(values) - 1)
+    return math.sqrt(var) * 100.0
+
+
+def _pearson_aligned(
+    rets_a: dict[str, float],
+    rets_b: dict[str, float],
+    window: int,
+) -> float | None:
+    common_dates = sorted(set(rets_a.keys()) & set(rets_b.keys()))[-window:]
+    if len(common_dates) < 10:
+        return None
+    xs = [rets_a[d] for d in common_dates]
+    ys = [rets_b[d] for d in common_dates]
+    mx = sum(xs) / float(len(xs))
+    my = sum(ys) / float(len(ys))
+    num = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    den_x = sum((x - mx) ** 2 for x in xs)
+    den_y = sum((y - my) ** 2 for y in ys)
+    if den_x <= 0.0 or den_y <= 0.0:
+        return None
+    r = num / math.sqrt(den_x * den_y)
+    return max(-1.0, min(1.0, r))
+
+
+def _compute_portfolio_risk(
+    conn: sqlite3.Connection,
+    plain_codes: Sequence[str],
+    code_names: dict[str, str],
+    as_of: str,
+) -> dict:
+    """计算监控池日收益率波动率（20/60日，ddof=1）与两两皮尔逊相关系数矩阵。"""
+    returns_by_code: dict[str, dict[str, float]] = {}
+    volatility: dict[str, dict[str, float | None]] = {}
+
+    for code in plain_codes:
+        rows = conn.execute(
+            """
+            SELECT trade_date, close
+            FROM fuyao_daily_quote
+            WHERE code=? AND trade_date <= ?
+            ORDER BY trade_date DESC
+            LIMIT 70
+            """,
+            (code, as_of),
+        ).fetchall()
+        rows = list(reversed(rows))
+        ret_map: dict[str, float] = {}
+        prev_close: float | None = None
+        for r in rows:
+            c = r["close"]
+            if prev_close is not None and prev_close > 0 and c is not None:
+                ret_map[r["trade_date"]] = (c - prev_close) / prev_close
+            if c is not None:
+                prev_close = c
+        returns_by_code[code] = ret_map
+        ret_vals = [ret_map[d] for d in sorted(ret_map.keys())]
+        vol_20 = _sample_std_pct(ret_vals[-20:])
+        vol_60 = _sample_std_pct(ret_vals[-60:])
+        volatility[code] = {
+            "vol_20d_pct": round(vol_20, 4) if vol_20 is not None else None,
+            "vol_60d_pct": round(vol_60, 4) if vol_60 is not None else None,
+        }
+
+    corr_20d: dict[str, dict[str, float | None]] = {}
+    corr_60d: dict[str, dict[str, float | None]] = {}
+    high_corr_pairs: list[dict] = []
+
+    for i, c1 in enumerate(plain_codes):
+        corr_20d[c1] = {}
+        corr_60d[c1] = {}
+        for j, c2 in enumerate(plain_codes):
+            if c1 == c2:
+                r20 = 1.0 if len(returns_by_code[c1]) >= 10 else None
+                r60 = 1.0 if len(returns_by_code[c1]) >= 10 else None
+            else:
+                raw20 = _pearson_aligned(returns_by_code[c1], returns_by_code[c2], 20)
+                raw60 = _pearson_aligned(returns_by_code[c1], returns_by_code[c2], 60)
+                r20 = round(raw20, 4) if raw20 is not None else None
+                r60 = round(raw60, 4) if raw60 is not None else None
+                if i < j and raw20 is not None and raw20 >= 0.70:
+                    high_corr_pairs.append({
+                        "code_a": c1,
+                        "name_a": code_names.get(c1, c1),
+                        "code_b": c2,
+                        "name_b": code_names.get(c2, c2),
+                        "corr_20d": round(raw20, 4),
+                    })
+            corr_20d[c1][c2] = r20
+            corr_60d[c1][c2] = r60
+
+    return {
+        "volatility": volatility,
+        "corr_20d": corr_20d,
+        "corr_60d": corr_60d,
+        "high_corr_pairs": high_corr_pairs,
+    }
+
+
+def _compute_quarterly_financials(fins_all: list[dict]) -> tuple[list[dict], str | None]:
+    """从累计报表按确定性相减拆出最多 4 个最近单季数据及归母占比下降提示。"""
+    q_map = {"03-31": 1, "06-30": 2, "09-30": 3, "12-31": 4}
+    by_yr_q: dict[tuple[int, int], dict] = {}
+    for f in fins_all:
+        rd = f.get("report_date") or ""
+        if len(rd) != 10:
+            continue
+        q_num = q_map.get(rd[5:])
+        if q_num is None:
+            continue
+        try:
+            yr = int(rd[:4])
+        except ValueError:
+            continue
+        by_yr_q[(yr, q_num)] = f
+
+    core_fields = ("operating_income", "net_profit", "parent_net_profit", "act_cash_flow_net", "capex_cash")
+    singles: dict[tuple[int, int], dict] = {}
+    for (yr, q_num), rec in by_yr_q.items():
+        vals: dict[str, float | None] = {}
+        if q_num == 1:
+            for fld in core_fields:
+                vals[fld] = rec.get(fld)
+        else:
+            prev_cum = by_yr_q.get((yr, q_num - 1))
+            for fld in core_fields:
+                curr_v = rec.get(fld)
+                prev_v = prev_cum.get(fld) if prev_cum is not None else None
+                if curr_v is not None and prev_v is not None:
+                    vals[fld] = curr_v - prev_v
+                else:
+                    vals[fld] = None
+
+        if not any(vals[fld] is not None for fld in core_fields):
+            continue
+
+        np_v = vals["net_profit"]
+        pnp_v = vals["parent_net_profit"]
+        ocf_v = vals["act_cash_flow_net"]
+        capex_v = vals["capex_cash"]
+        minority = (np_v - pnp_v) if (np_v is not None and pnp_v is not None) else None
+        parent_ratio = (pnp_v / np_v * 100.0) if (pnp_v is not None and np_v is not None and np_v > 0) else None
+        fcf = (ocf_v - capex_v) if (ocf_v is not None and capex_v is not None) else None
+
+        singles[(yr, q_num)] = {
+            "fiscal_year": yr,
+            "quarter": q_num,
+            "label": f"{yr}Q{q_num}",
+            "operating_income": vals["operating_income"],
+            "net_profit": np_v,
+            "parent_net_profit": pnp_v,
+            "minority_net_profit": minority,
+            "parent_ratio_pct": round(parent_ratio, 2) if parent_ratio is not None else None,
+            "act_cash_flow_net": ocf_v,
+            "capex_cash": capex_v,
+            "fcf_balance": fcf,
+            "rev_qoq_pct": None,
+            "merged_np_qoq_pct": None,
+            "parent_np_qoq_pct": None,
+        }
+
+    def _qoq(curr_v: float | None, prev_v: float | None) -> float | None:
+        if curr_v is None or prev_v is None or prev_v <= 0:
+            return None
+        return round((curr_v / prev_v - 1.0) * 100.0, 2)
+
+    for (yr, q_num), qrec in singles.items():
+        prev_key = (yr - 1, 4) if q_num == 1 else (yr, q_num - 1)
+        prev_q = singles.get(prev_key)
+        if prev_q:
+            qrec["rev_qoq_pct"] = _qoq(qrec["operating_income"], prev_q["operating_income"])
+            qrec["merged_np_qoq_pct"] = _qoq(qrec["net_profit"], prev_q["net_profit"])
+            qrec["parent_np_qoq_pct"] = _qoq(qrec["parent_net_profit"], prev_q["parent_net_profit"])
+
+    ordered_keys = sorted(singles.keys(), reverse=True)[:4]
+    quarterly_list = [singles[k] for k in ordered_keys]
+
+    attribution_alert: str | None = None
+    if len(quarterly_list) >= 2:
+        curr_q, prev_q = quarterly_list[0], quarterly_list[1]
+        expected_prev = (
+            (curr_q["fiscal_year"] - 1, 4)
+            if curr_q["quarter"] == 1
+            else (curr_q["fiscal_year"], curr_q["quarter"] - 1)
+        )
+        if (prev_q["fiscal_year"], prev_q["quarter"]) == expected_prev:
+            if (
+                curr_q["net_profit"] is not None
+                and prev_q["net_profit"] is not None
+                and curr_q["parent_net_profit"] is not None
+                and prev_q["parent_net_profit"] is not None
+                and curr_q["parent_ratio_pct"] is not None
+                and prev_q["parent_ratio_pct"] is not None
+            ):
+                merged_inc = curr_q["net_profit"] - prev_q["net_profit"]
+                parent_inc = curr_q["parent_net_profit"] - prev_q["parent_net_profit"]
+                if merged_inc > 0 and (prev_q["parent_ratio_pct"] - curr_q["parent_ratio_pct"]) > 5.0:
+                    inc_ratio = parent_inc / merged_inc * 100.0
+                    attribution_alert = (
+                        f"> **利润归属提示**：{curr_q['label']} 归母占比由 "
+                        f"{prev_q['parent_ratio_pct']:.2f}% 降至 {curr_q['parent_ratio_pct']:.2f}%，"
+                        f"单季新增合并净利中归母占比 {inc_ratio:.2f}%。"
+                    )
+
+    return quarterly_list, attribution_alert
+
+
 def build_prod_brief(
     conn: sqlite3.Connection,
     codes: Sequence[str],
     benchmarks: Sequence[tuple[str, str]],
     gate_report: dict,
 ) -> tuple[str, dict]:
-    """基于洁净生产库构建零噪音 Markdown + JSON 双格式投研底稿。"""
+    """基于洁净生产库构建零噪音机构级 Markdown + JSON 双格式投研底稿 v2。"""
     plain_codes = list(dict.fromkeys(from_thscode(c) for c in codes))
     as_of = gate_report["latest_trade_date"]
     generated_at = now_local()
+
+    code_names: dict[str, str] = {}
+    for code in plain_codes:
+        nrow = conn.execute("SELECT name FROM fuyao_stock_basic WHERE code=?", (code,)).fetchone()
+        code_names[code] = nrow["name"] if (nrow and nrow["name"]) else code
+
+    portfolio_risk = _compute_portfolio_risk(conn, plain_codes, code_names, as_of)
 
     bench_stats: dict[str, dict] = {}
     for b_code, _ in benchmarks:
@@ -1460,13 +1714,13 @@ def build_prod_brief(
         }
 
     md: list[str] = [
-        "# 生产级盘后投研数据底稿（同花顺扶摇单一权威源）",
+        "# 生产级盘后投研数据底稿 v2（同花顺扶摇单一权威源）",
         "",
         f"- **数据交易日**：`{as_of}`",
         f"- **生成时间**：`{generated_at}`",
         "- **数据源与口径**：100% 同花顺扶摇官方 API（个股日线统一 `forward` 前复权；原始 `null` 显示为 `—`，绝不补零；已剔除所有历史爬虫与泛市场噪音新闻）",
         f"- **质量门禁**：`PASSED`（覆盖 {len(plain_codes)} 只个股 + {len(bench_stats)} 个宽基基准）",
-        "- **明确未提供项**：主力资金流（扶摇外部 API 暂未开放）、总市值/换手率（当前快照接口未返回）；宏观政策与产业现货价（如煤价、DRAM 现货、海外映射）请由 Gemini 联网补充。",
+        "- **明确未提供项**：主力资金流、扣非归母净利润绝对额（已提供官方扣非加权ROE对照）、限售股解禁日历（已提供原生流通市值与估算流通占比）均暂未由扶摇外部 API 提供；宏观政策、产业现货价及解禁明细请由强模型联网核验补充。",
         "",
         "## 一、市场宽基基准对照",
         "",
@@ -1514,8 +1768,42 @@ def build_prod_brief(
         )
     else:
         md.append("- 涨停情绪：—（暂无市场情绪统计数据）")
+
     md.append("")
-    md.append("## 二、个股权威事实档案")
+    md.append("## 二、监控池组合风险与相关性矩阵")
+    md.append("")
+    vol_header = "| 标的 | 代码 | 近20日日波动率 | 近60日日波动率 |"
+    md.append(vol_header)
+    md.append("|---|---|---:|---:|")
+    for c in plain_codes:
+        v_info = portfolio_risk["volatility"].get(c, {})
+        md.append(
+            f"| {code_names.get(c, c)} | `{c}` | "
+            f"{_fmt_num(v_info.get('vol_20d_pct'), suffix='%')} | "
+            f"{_fmt_num(v_info.get('vol_60d_pct'), suffix='%')} |"
+        )
+    if len(plain_codes) >= 2:
+        md.append("")
+        md.append("**两两皮尔逊相关系数矩阵（近20日 / 近60日，对齐交易日样本 ≥ 10）**")
+        md.append("")
+        col_names = [f"{code_names.get(c, c)}({c})" for c in plain_codes]
+        md.append("| 标的 | " + " | ".join(col_names) + " |")
+        md.append("|---|" + "|".join("---:" for _ in plain_codes) + "|")
+        for c1 in plain_codes:
+            cells = []
+            for c2 in plain_codes:
+                r20 = portfolio_risk["corr_20d"][c1][c2]
+                r60 = portfolio_risk["corr_60d"][c1][c2]
+                cells.append(f"{_fmt_num(r20)} / {_fmt_num(r60)}")
+            md.append(f"| {code_names.get(c1, c1)}({c1}) | " + " | ".join(cells) + " |")
+        for pair in portfolio_risk["high_corr_pairs"]:
+            md.append("")
+            md.append(
+                f"**高相关警告**：{pair['name_a']} 与 {pair['name_b']} 近20日相关系数 "
+                f"**{pair['corr_20d']:.2f}**，实质同源风险敞口，仓位应合并管理。"
+            )
+    md.append("")
+    md.append("## 三、个股权威事实档案")
     md.append("")
 
     payload_stocks: list[dict] = []
@@ -1581,35 +1869,12 @@ def build_prod_brief(
 
         val = dict(
             conn.execute(
-                "SELECT trade_date, close, pe_ttm, pe_mrq, pb_mrq, ps_ttm, pcf_ttm "
+                "SELECT trade_date, close, pe_ttm, pe_mrq, pb_mrq, ps_ttm, pcf_ttm, float_market_cap "
                 "FROM fuyao_valuation_snapshot WHERE code=? AND trade_date <= ? "
                 "ORDER BY trade_date DESC LIMIT 1",
                 (code, as_of),
             ).fetchone()
         )
-
-        # 近 12 个月除息现金分红与隐含股息率
-        as_of_date = _normalize_date(as_of)
-        div_start_iso = (as_of_date - timedelta(days=365)).isoformat()
-        div_rows = conn.execute(
-            """
-            SELECT ex_date, dividend_per_share, per_share_bonus
-            FROM fuyao_corporate_action
-            WHERE code=? AND ex_date > ? AND ex_date <= ?
-            ORDER BY ex_date DESC
-            """,
-            (code, div_start_iso, as_of),
-        ).fetchall()
-        pos_divs = [
-            r for r in div_rows if r["dividend_per_share"] is not None and r["dividend_per_share"] > 0
-        ]
-        ttm_dps = round(sum(float(r["dividend_per_share"]) for r in pos_divs), 4) if pos_divs else None
-        ttm_div_yield = (
-            (ttm_dps / latest_close * 100.0)
-            if (ttm_dps is not None and latest_close is not None and latest_close > 0)
-            else None
-        )
-        latest_div = dict(pos_divs[0]) if pos_divs else None
 
         # 全部已同步财报（Markdown 展示最近 6 期，JSON 保留全部）
         fins_all = [
@@ -1617,10 +1882,10 @@ def build_prod_brief(
             for r in conn.execute(
                 """
                 SELECT report_date, disclosure_date, fiscal_year, fiscal_period,
-                       operating_income, rd_expenses, parent_net_profit, basic_eps,
+                       operating_income, rd_expenses, net_profit, parent_net_profit, basic_eps,
                        cash, accounts_receivable, act_cash_flow_net, capex_cash,
                        dividends_paid_cash,
-                       roe_weighted, gross_margin, net_margin, debt_ratio,
+                       roe_weighted, roe_deduct_weighted, gross_margin, net_margin, debt_ratio,
                        revenue_yoy, net_profit_yoy, current_ratio
                 FROM fuyao_financial_statement
                 WHERE code=?
@@ -1629,7 +1894,159 @@ def build_prod_brief(
                 (code,),
             ).fetchall()
         ]
+        fins_by_date = {f["report_date"]: f for f in fins_all}
+
+        # 滚动 4 季归母净利润 & 流通市值派生指标
+        float_mcap = val.get("float_market_cap")
+        amt_yuan = latest_q["amount_yuan"]
+        turnover_est_pct = (
+            (amt_yuan / float_mcap * 100.0)
+            if (amt_yuan is not None and amt_yuan > 0 and float_mcap is not None and float_mcap > 0)
+            else None
+        )
+        ttm_parent_np: float | None = None
+        if fins_all:
+            latest_f = fins_all[0]
+            lrd = latest_f["report_date"]
+            if lrd.endswith("-12-31"):
+                ttm_parent_np = latest_f["parent_net_profit"]
+            elif len(lrd) == 10:
+                yr_l = int(lrd[:4])
+                mmdd = lrd[5:]
+                p_curr = latest_f["parent_net_profit"]
+                y_prev = (fins_by_date.get(f"{yr_l - 1}-12-31") or {}).get("parent_net_profit")
+                p_prev = (fins_by_date.get(f"{yr_l - 1}-{mmdd}") or {}).get("parent_net_profit")
+                if p_curr is not None and y_prev is not None and p_prev is not None:
+                    ttm_parent_np = p_curr + y_prev - p_prev
+
+        implied_total_mcap_a = (
+            (ttm_parent_np * val["pe_ttm"])
+            if (ttm_parent_np is not None and ttm_parent_np > 0 and val.get("pe_ttm") is not None and val["pe_ttm"] > 0)
+            else None
+        )
+        implied_float_ratio_pct = (
+            (float_mcap / implied_total_mcap_a * 100.0)
+            if (float_mcap is not None and implied_total_mcap_a is not None and implied_total_mcap_a > 0)
+            else None
+        )
+        val["turnover_est_pct"] = round(turnover_est_pct, 4) if turnover_est_pct is not None else None
+        val["implied_total_mcap_a"] = implied_total_mcap_a
+        val["implied_float_ratio_pct"] = (
+            round(implied_float_ratio_pct, 2) if implied_float_ratio_pct is not None else None
+        )
+
+        # 财报派生字段（少数股东损益、归母占比、合并净现比、自由现金流、上年亏损纠偏、比较期披露日标注）
+        as_of_date = _normalize_date(as_of)
+        for f in fins_all:
+            if not f["report_date"].endswith(("-06-30", "-12-31")):
+                f["roe_deduct_weighted"] = None
+            np_v = f.get("net_profit")
+            pnp_v = f.get("parent_net_profit")
+            ocf_v = f.get("act_cash_flow_net")
+            capex_v = f.get("capex_cash")
+
+            f["minority_net_profit"] = (
+                (np_v - pnp_v) if (np_v is not None and pnp_v is not None) else None
+            )
+            f["parent_net_profit_ratio_pct"] = (
+                round(pnp_v / np_v * 100.0, 2)
+                if (pnp_v is not None and np_v is not None and np_v > 0)
+                else None
+            )
+            f["ocf_to_merged_np"] = (
+                round(ocf_v / np_v, 4)
+                if (ocf_v is not None and np_v is not None and np_v > 0)
+                else None
+            )
+            f["fcf_balance"] = (
+                (ocf_v - capex_v) if (ocf_v is not None and capex_v is not None) else None
+            )
+
+            rd = f["report_date"]
+            prev_y = fins_by_date.get(f"{int(rd[:4]) - 1}{rd[4:]}") if len(rd) == 10 else None
+            if prev_y and prev_y.get("parent_net_profit") is not None and prev_y["parent_net_profit"] <= 0:
+                if pnp_v is not None and pnp_v > 0:
+                    f["net_profit_yoy_display"] = "扭亏为盈"
+                elif pnp_v is not None:
+                    f["net_profit_yoy_display"] = "上年亏损/不适用"
+                else:
+                    f["net_profit_yoy_display"] = "—"
+            else:
+                f["net_profit_yoy_display"] = _fmt_signed(f.get("net_profit_yoy"))
+
+            disc = f.get("disclosure_date")
+            if disc:
+                days_diff = (_normalize_date(disc) - _normalize_date(rd)).days
+                if days_diff > 180:
+                    if basic.get("list_date") and rd < basic["list_date"]:
+                        f["disclosure_date_kind"] = "pre_ipo"
+                        f["disclosure_date_display"] = f"招股期({disc})"
+                    else:
+                        f["disclosure_date_kind"] = "comparative"
+                        f["disclosure_date_display"] = f"比较期({disc})"
+                else:
+                    f["disclosure_date_kind"] = "original"
+                    f["disclosure_date_display"] = disc
+            else:
+                f["disclosure_date_kind"] = None
+                f["disclosure_date_display"] = "—"
+
         fins_md = fins_all[:6]
+        quarterly_financials, attribution_alert = _compute_quarterly_financials(fins_all)
+
+        # 全部历史现金除息分红（用于 TTM + 近 3 年度汇总 + 上一财年分红率）
+        all_pos_divs = conn.execute(
+            """
+            SELECT ex_date, dividend_per_share, per_share_bonus
+            FROM fuyao_corporate_action
+            WHERE code=? AND ex_date <= ? AND dividend_per_share IS NOT NULL AND dividend_per_share > 0
+            ORDER BY ex_date DESC
+            """,
+            (code, as_of),
+        ).fetchall()
+        div_start_iso = (as_of_date - timedelta(days=365)).isoformat()
+        pos_divs = [r for r in all_pos_divs if r["ex_date"] > div_start_iso]
+        ttm_dps = round(sum(float(r["dividend_per_share"]) for r in pos_divs), 4) if pos_divs else None
+        ttm_div_yield = (
+            (ttm_dps / latest_close * 100.0)
+            if (ttm_dps is not None and latest_close is not None and latest_close > 0)
+            else None
+        )
+        latest_div = dict(pos_divs[0]) if pos_divs else None
+
+        by_year: dict[str, list[float]] = {}
+        for r in all_pos_divs:
+            yr_str = r["ex_date"][:4]
+            by_year.setdefault(yr_str, []).append(float(r["dividend_per_share"]))
+        annual_history = [
+            {
+                "year": yr_str,
+                "total_dps": round(sum(vals), 4),
+                "count": len(vals),
+                "partial": yr_str == as_of[:4],
+            }
+            for yr_str, vals in sorted(by_year.items(), key=lambda kv: kv[0], reverse=True)[:3]
+        ]
+
+        last_fiscal_year_payout: dict | None = None
+        for f in fins_all:
+            if f["report_date"].endswith("-12-31") and f.get("basic_eps") is not None and f["basic_eps"] > 0:
+                fy = int(f["report_date"][:4])
+                fy_start = f"{fy}-07-01"
+                fy_end = f"{fy + 1}-06-30"
+                fy_dps = sum(
+                    float(r["dividend_per_share"])
+                    for r in all_pos_divs
+                    if fy_start <= r["ex_date"] <= fy_end
+                )
+                if fy_dps > 0:
+                    last_fiscal_year_payout = {
+                        "fiscal_year": fy,
+                        "dps": round(fy_dps, 4),
+                        "basic_eps": f["basic_eps"],
+                        "payout_ratio_pct": round(fy_dps / f["basic_eps"] * 100.0, 2),
+                    }
+                break
 
         # 最多 6 条公告：优先最近 3 条有结构化解读 + 最近 3 条最新公告，去重后按日期倒序
         interp_notices = conn.execute(
@@ -1790,24 +2207,60 @@ def build_prod_brief(
         if rel_parts:
             md.append(f"- **相对基准超额**：{'；'.join(rel_parts)}")
 
+        cap_parts = []
+        if float_mcap is not None:
+            cap_parts.append(f"流通市值 **{_fmt_yi(float_mcap)}**")
+        if turnover_est_pct is not None:
+            cap_parts.append(f"推算日换手率 **{turnover_est_pct:.2f}%**")
+        if implied_total_mcap_a is not None:
+            cap_parts.append(
+                f"估算A股口径总市值 {_fmt_yi(implied_total_mcap_a)}"
+                + (
+                    f"/流通占比 **{implied_float_ratio_pct:.2f}%**"
+                    if implied_float_ratio_pct is not None
+                    else ""
+                )
+                + "（基于PE-TTM×滚动归母估算，A+H股需区分港股）"
+            )
+        cap_suffix = ("｜" + "｜".join(cap_parts)) if cap_parts else ""
+        low_float_note = (
+            "｜**低流通盘提示**：流通占比偏低，请核查限售股解禁日历"
+            if (implied_float_ratio_pct is not None and implied_float_ratio_pct < 20.0)
+            else ""
+        )
         md.append(
             f"- **权威估值快照（`{val['trade_date']}`）**："
             f"PE-TTM **{_fmt_num(val['pe_ttm'])}**｜PE-MRQ {_fmt_num(val['pe_mrq'])}｜"
             f"PB-MRQ **{_fmt_num(val['pb_mrq'])}**｜PS-TTM {_fmt_num(val['ps_ttm'])}｜PCF-TTM {_fmt_num(val['pcf_ttm'])}"
+            f"{cap_suffix}{low_float_note}"
         )
 
+        div_lines = []
         if ttm_dps is not None:
             latest_div_str = (
                 f"最近 {latest_div['ex_date']} 每股 {latest_div['dividend_per_share']:.3f}元"
                 if latest_div
                 else "—"
             )
-            md.append(
-                f"- **股息与分红（近12个月除息口径）**：每股现金分红 **{ttm_dps:.3f}元**｜"
-                f"隐含股息率 **{_fmt_num(ttm_div_yield, suffix='%')}**（{len(pos_divs)}次除息，{latest_div_str}）"
+            div_lines.append(
+                f"每股现金分红 **{ttm_dps:.3f}元**｜隐含股息率 **{_fmt_num(ttm_div_yield, suffix='%')}**"
+                f"（{len(pos_divs)}次除息，{latest_div_str}）"
             )
         else:
-            md.append("- **股息与分红（近12个月除息口径）**：近12个月无现金除息分红记录")
+            div_lines.append("近12个月无现金除息分红记录")
+        if annual_history:
+            hist_str = "｜".join(
+                f"{h['year']}年" + (f"(截至{as_of})" if h["partial"] else "") + f": {h['total_dps']:.3f}元({h['count']}次)"
+                for h in annual_history
+            )
+            div_lines.append(f"历年除息：{hist_str}")
+        if last_fiscal_year_payout:
+            p = last_fiscal_year_payout
+            div_lines.append(
+                f"上一财年({p['fiscal_year']})估算分红率 **{p['payout_ratio_pct']:.1f}%**"
+                "（口径提醒：近12个月除息口径通常未含本财年尚未公告的年度分红）"
+            )
+        md.append(f"- **股息与分红（近12个月除息口径）**：{'；'.join(div_lines)}")
 
         # 市场关注与博弈信号
         if hot_signal:
@@ -1853,24 +2306,53 @@ def build_prod_brief(
         md.append(f"**近 {len(fins_md)} 期三大财报核心质量指标**")
         md.append("")
         md.append(
-            "| 报告期 | 真实披露日 | 营收(同比) | 归母净利(同比) | 毛利率 | ROE | 研发费用 | 经营现金流 | 净现比 | 资本开支 | 分红支付 | 货币资金 | 应收账款 | 负债率 |"
+            "| 报告期 | 真实披露日 | 营收(同比) | 合并净利 | 归母净利(同比) | 归母占比 | 毛利率 | ROE | 扣非ROE | 研发费用 | 经营现金流 | 合并净现比 | 资本开支 | 自由现金流 | 分红及付息支付 | 货币资金 | 应收账款 | 负债率 |"
         )
-        md.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+        md.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
         for f in fins_md:
-            ocf_ratio = None
-            if f["act_cash_flow_net"] is not None and f["parent_net_profit"] and f["parent_net_profit"] != 0:
-                ocf_ratio = f["act_cash_flow_net"] / f["parent_net_profit"]
             rev_str = f"{_fmt_yi(f['operating_income'])} ({_fmt_signed(f['revenue_yoy'])})"
-            np_str = f"{_fmt_yi(f['parent_net_profit'])} ({_fmt_signed(f['net_profit_yoy'])})"
+            np_str = f"{_fmt_yi(f['parent_net_profit'])} ({f['net_profit_yoy_display']})"
             md.append(
-                f"| {f['report_date']} | {f['disclosure_date'] or '—'} | {rev_str} | {np_str} | "
+                f"| {f['report_date']} | {f['disclosure_date_display']} | {rev_str} | "
+                f"{_fmt_yi(f['net_profit'])} | {np_str} | "
+                f"{_fmt_num(f['parent_net_profit_ratio_pct'], suffix='%')} | "
                 f"{_fmt_num(f['gross_margin'], suffix='%')} | {_fmt_num(f['roe_weighted'], suffix='%')} | "
+                f"{_fmt_num(f['roe_deduct_weighted'], suffix='%')} | "
                 f"{_fmt_yi(f['rd_expenses'])} | {_fmt_yi(f['act_cash_flow_net'])} | "
-                f"{_fmt_num(ocf_ratio, suffix='x')} | {_fmt_yi(f['capex_cash'])} | "
-                f"{_fmt_yi(f['dividends_paid_cash'])} | "
+                f"{_fmt_num(f['ocf_to_merged_np'], suffix='x')} | {_fmt_yi(f['capex_cash'])} | "
+                f"{_fmt_yi(f['fcf_balance'])} | {_fmt_yi(f['dividends_paid_cash'])} | "
                 f"{_fmt_yi(f['cash'])} | {_fmt_yi(f['accounts_receivable'])} | "
                 f"{_fmt_num(f['debt_ratio'], suffix='%')} |"
             )
+        md.append("")
+        md.append(
+            "注：标注为“比较期/招股期”的日期系后续定期报告比较列时间，非原首次披露日；"
+            "“分红及付息支付”为现金流量表“分配股利、利润或偿付利息支付的现金”，计算股息率请以上方每股现金除息为准；"
+            "自由现金流 = 经营现金流净额 − 购建长期资产付现；"
+            "扣非ROE仅在半年报(06-30)/年报(12-31)披露，扶摇在Q1/Q3静默沿用上期值，本底稿已拦截置为—。"
+        )
+
+        if quarterly_financials:
+            md.append("")
+            md.append("**单季度财务拆分表（近 4 个可算单季，确定性相减）**")
+            md.append("")
+            md.append(
+                "| 单季 | 营收(环比) | 合并净利(环比) | 归母净利(环比) | 少数股东损益 | 归母占比 | 经营现金流 | 资本开支 | 自由现金流 |"
+            )
+            md.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+            for q in quarterly_financials:
+                md.append(
+                    f"| {q['label']} | {_fmt_yi(q['operating_income'])} ({_fmt_signed(q['rev_qoq_pct'])}) | "
+                    f"{_fmt_yi(q['net_profit'])} ({_fmt_signed(q['merged_np_qoq_pct'])}) | "
+                    f"{_fmt_yi(q['parent_net_profit'])} ({_fmt_signed(q['parent_np_qoq_pct'])}) | "
+                    f"{_fmt_yi(q['minority_net_profit'])} | "
+                    f"{_fmt_num(q['parent_ratio_pct'], suffix='%')} | "
+                    f"{_fmt_yi(q['act_cash_flow_net'])} | {_fmt_yi(q['capex_cash'])} | "
+                    f"{_fmt_yi(q['fcf_balance'])} |"
+                )
+            if attribution_alert:
+                md.append("")
+                md.append(attribution_alert)
 
         md.append("")
         md.append("**近期官方公告与结构化解读（最多 6 条，优先含解读公告）**")
@@ -1879,7 +2361,9 @@ def build_prod_brief(
                 tag = f" / `{n['notice_type']}`" if n.get("notice_type") else ""
                 md.append(f"- [{n['notice_date'] or '—'}{tag}] **{n['title']}**")
                 if n.get("interpretation_text"):
-                    md.append(f"  - 解读：{n['interpretation_text']}")
+                    md.append(
+                        f"  - 上游官方摘要（历史时点，价格与估值以当日快照及一手报价为准）：{n['interpretation_text']}"
+                    )
         else:
             md.append("- 近期无可用官方公告。")
 
@@ -1899,6 +2383,7 @@ def build_prod_brief(
             md.append("- 近期无标题直指本公司的高相关资讯（已自动过滤泛市场噪音）。")
         md.append("")
 
+        vol_info = portfolio_risk["volatility"].get(code, {})
         payload_stocks.append({
             "basic": basic,
             "concepts": concepts,
@@ -1917,12 +2402,16 @@ def build_prod_brief(
                 "low_52w": low_52w,
                 "pos_52w_pct": pos_52w_pct,
                 "window_bars": len(w52_quotes),
+                "vol_20d_pct": vol_info.get("vol_20d_pct"),
+                "vol_60d_pct": vol_info.get("vol_60d_pct"),
             },
             "dividends": {
                 "ttm_cash_dividend_per_share": ttm_dps,
                 "ttm_dividend_yield_pct": ttm_div_yield,
                 "ex_count_12m": len(pos_divs),
                 "latest": latest_div,
+                "annual_history": annual_history,
+                "last_fiscal_year_payout": last_fiscal_year_payout,
             },
             "signals": {
                 "hot_rank": hot_signal,
@@ -1932,24 +2421,26 @@ def build_prod_brief(
             "industry_benchmark": ind_stats,
             "valuation": val,
             "financials": fins_all,
+            "quarterly_financials": quarterly_financials,
             "notices": notices,
             "news": news_items,
         })
 
     if gate_report.get("warnings"):
-        md.append("## 三、数据告警与边界提示")
+        md.append("## 四、数据告警与边界提示")
         for w in gate_report["warnings"]:
             md.append(f"- {w}")
         md.append("")
 
     markdown_text = "\n".join(md).rstrip() + "\n"
     json_payload = {
-        "schema_version": "fuyao-prod-brief-v1",
+        "schema_version": "fuyao-prod-brief-v2",
         "as_of": as_of,
         "generated_at": generated_at,
         "source": "同花顺扶摇官方 API（单一源）",
         "gate": gate_report,
         "market_sentiment": market_sentiment,
+        "portfolio_risk": portfolio_risk,
         "benchmarks": bench_stats,
         "stocks": payload_stocks,
     }
