@@ -44,5 +44,8 @@ fi
 trap release_lock EXIT HUP INT TERM
 
 cd "$PROJECT_ROOT" || exit 1
-/Users/deyong/miniconda3/bin/python3 -B fuyao_prod_sync.py --pool config/watch_pool.json --out-dir reports/prod
-exit $?
+print -r -- "[$(date '+%Y-%m-%d %H:%M:%S')] start fuyao_daily"
+/Users/deyong/miniconda3/bin/python3 -B fuyao_prod_sync.py --pool config/watch_pool.json --out-dir reports/prod --skip-non-trading-day
+rc=$?
+print -r -- "[$(date '+%Y-%m-%d %H:%M:%S')] end fuyao_daily exit=$rc"
+exit "$rc"

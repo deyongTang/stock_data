@@ -16,7 +16,7 @@ import math
 import os
 import re
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Sequence
 
@@ -70,6 +70,22 @@ def default_prod_schema_path() -> Path:
 
 def default_prod_db_path() -> Path:
     return Path(__file__).resolve().parents[3] / "var" / "fuyao_prod.db"
+
+
+def is_a_share_trading_day(client: FuyaoClient, target_date: str | date) -> bool:
+    """查询扶摇官方交易日历接口，判断目标日期是否为 A 股交易日。"""
+    norm_d = target_date if isinstance(target_date, date) else _normalize_date(target_date)
+    ymd = norm_d.strftime("%Y%m%d")
+    data = client.get(
+        "/api/a-share/calendar/trading-days",
+        params={"start_date": ymd, "end_date": ymd},
+    )
+    dates = {
+        str(item.get("date")).strip()
+        for item in (data.get("item") or [])
+        if isinstance(item, dict) and item.get("date") is not None
+    }
+    return ymd in dates
 
 
 def _ensure_column(conn: sqlite3.Connection, table: str, column: str, col_type: str) -> None:

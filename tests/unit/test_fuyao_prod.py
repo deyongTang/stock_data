@@ -14,6 +14,7 @@ from astock.sources.fuyao_prod import (
     DEFAULT_BENCHMARKS,
     QualityGateError,
     init_prod_db,
+    is_a_share_trading_day,
     publish_prod_brief,
     sync_prod_basic_and_boards,
     sync_prod_corporate_actions,
@@ -1457,6 +1458,62 @@ class FuyaoProdTests(unittest.TestCase):
         pub2 = publish_prod_brief(self.conn, codes, DEFAULT_BENCHMARKS, self.out_dir)
         md_text2 = Path(pub2["md_path"]).read_text(encoding="utf-8")
         self.assertIn("> **利润归属提示**：2026Q3 归母占比由 80.00% 降至 20.00%，单季新增合并净利中归母占比 -100.00%。", md_text2)
+
+    def test_is_a_share_trading_day_and_cli_skip_non_trading_day(self):
+        from datetime import date
+        from unittest import mock
+
+        sys.path.insert(0, str(ROOT))
+        import fuyao_prod_sync
+
+        def handler(url, params, headers):
+            if url.endswith("/api/a-share/calendar/trading-days"):
+                s = params.get("start_date")
+                if s == "20261223":
+                    return FakeResponse(200, {"code": 0, "message": "success", "data": {
+                        "timestamp": 1798033000000,
+                        "item": [{"date_ms": 1797955200000, "date": "20261223"}],
+                    }})
+                return FakeResponse(200, {"code": 0, "message": "success", "data": {
+                    "timestamp": 1798033000000,
+                    "item": [],
+                }})
+            raise AssertionError(f"Unexpected non-calendar URL called: {url}")
+
+        session = FakeSession(handler)
+        client = FuyaoClient("test-key", session=session, sleep_fn=lambda _: None)
+
+        self.assertTrue(is_a_share_trading_day(client, "2026-12-23"))
+        self.assertTrue(is_a_share_trading_day(client, date(2026, 12, 23)))
+        self.assertFalse(is_a_share_trading_day(client, "2026-10-01"))
+        self.assertFalse(is_a_share_trading_day(client, date(2026, 10, 1)))
+
+        # Verify fuyao_prod_sync.main skips non-trading day cleanly with exit code 0
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        existing_report = self.out_dir / "stock_analysis_report_20261223.md"
+        sentinel = "# EXISTING VALID REPORT\n不得覆盖\n"
+        existing_report.write_bytes(sentinel.encode("utf-8"))
+
+        cli_session = FakeSession(handler)
+        cli_client = FuyaoClient("test-key", session=cli_session, sleep_fn=lambda _: None)
+        fake_now = mock.Mock()
+        fake_now.date.return_value = date(2026, 10, 1)
+
+        with mock.patch.object(fuyao_prod_sync, "load_api_key", return_value="test-key"), \
+             mock.patch.object(fuyao_prod_sync, "load_base_url", return_value="https://fuyao.aicubes.cn"), \
+             mock.patch.object(fuyao_prod_sync, "FuyaoClient", return_value=cli_client), \
+             mock.patch.object(fuyao_prod_sync, "datetime") as mock_dt:
+            mock_dt.now.return_value = fake_now
+            rc = fuyao_prod_sync.main([
+                "--skip-non-trading-day",
+                "--db", str(self.db_path),
+                "--out-dir", str(self.out_dir),
+            ])
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(cli_session.calls), 1)
+        self.assertTrue(cli_session.calls[0][0].endswith("/api/a-share/calendar/trading-days"))
+        self.assertEqual(existing_report.read_bytes(), sentinel.encode("utf-8"))
 
 
 if __name__ == "__main__":

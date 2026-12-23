@@ -38,6 +38,7 @@ from astock.sources.fuyao_prod import (
     QualityGateError,
     default_prod_db_path,
     init_prod_db,
+    is_a_share_trading_day,
     publish_prod_brief,
     sync_prod_basic_and_boards,
     sync_prod_corporate_actions,
@@ -91,6 +92,7 @@ def main(argv=None) -> int:
     parser.add_argument("--out-dir", type=Path, default=root / "reports" / "prod", help="原子发布目录")
     parser.add_argument("--check", action="store_true", help="仅检查 API 连通性，不接触数据库")
     parser.add_argument("--validate-only", action="store_true", help="仅运行质量门禁与发布，不调用 API")
+    parser.add_argument("--skip-non-trading-day", action="store_true", help="非 A 股交易日跳过同步与发布（退出码 0）")
     args = parser.parse_args(argv)
 
     try:
@@ -112,6 +114,10 @@ def main(argv=None) -> int:
                 client = FuyaoClient(api_key, base_url=base_url)
 
                 today = datetime.now(SHANGHAI_TZ).date()
+                if args.skip_non_trading_day and not is_a_share_trading_day(client, today):
+                    print(f"[skip] {today.isoformat()} 非 A 股交易日，跳过本次定时同步")
+                    return 0
+
                 start_iso = (today - timedelta(days=max(30, int(args.days)))).isoformat()
                 end_iso = today.isoformat()
 
