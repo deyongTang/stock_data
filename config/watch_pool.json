@@ -10,5 +10,12 @@
     {"thscode": "000300.SH", "name": "沪深300"},
     {"thscode": "000688.SH", "name": "科创50"},
     {"thscode": "000001.SH", "name": "上证指数"}
+  ],
+  "ah_pairs": {
+    "688981": "HK.00981"
+  },
+  "overseas_peers": [
+    {"symbol": "US.MU", "name": "美光科技", "role": "存储/DRAM海外映射"},
+    {"symbol": "US.NVDA", "name": "英伟达", "role": "AI算力/半导体海外映射"}
   ]
 }

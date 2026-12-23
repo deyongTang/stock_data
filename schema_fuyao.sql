@@ -219,3 +219,119 @@ CREATE TABLE IF NOT EXISTS fuyao_stock_news (
     FOREIGN KEY (code) REFERENCES fuyao_stock_basic(code)
 );
 CREATE INDEX IF NOT EXISTS idx_fuyao_stock_news_code_time ON fuyao_stock_news(code, publish_time DESC);
+
+-- ============================================================================
+-- 富途牛牛 OpenAPI 物理隔离增量补充表（兼容 A 股 / 港股 / 美股 / 外汇，不设外键）
+-- 注意：严禁使用富途 A 股 dividend_lfy / dividend_lfy_ratio 覆盖扶摇分红数据。
+-- ============================================================================
+
+-- 15. 富途原生行情快照（含总股本/流通股本/总市值/流通市值/换手率/跨市场及汇率）
+CREATE TABLE IF NOT EXISTS futu_quote_snapshot (
+    symbol               TEXT NOT NULL,
+    trade_date           TEXT NOT NULL,
+    market               TEXT,
+    name                 TEXT,
+    last_price           REAL,
+    prev_close_price     REAL,
+    open_price           REAL,
+    high_price           REAL,
+    low_price            REAL,
+    volume               REAL,
+    turnover             REAL,
+    turnover_rate        REAL,
+    amplitude            REAL,
+    issued_shares        REAL,
+    outstanding_shares   REAL,
+    total_market_val     REAL,
+    circular_market_val  REAL,
+    pe_ratio             REAL,
+    pe_ttm_ratio         REAL,
+    pb_ratio             REAL,
+    close_price_5day     REAL,
+    close_price_20day    REAL,
+    close_price_60day    REAL,
+    highest52weeks_price REAL,
+    lowest52weeks_price  REAL,
+    sec_status           TEXT,
+    suspension           INTEGER,
+    data_time_ms         INTEGER,
+    raw_json             TEXT,
+    fetched_at           TEXT NOT NULL,
+    PRIMARY KEY (symbol, trade_date)
+);
+
+-- 16. 富途主力/分档资金流历史
+CREATE TABLE IF NOT EXISTS futu_capital_flow (
+    symbol           TEXT NOT NULL,
+    trade_date       TEXT NOT NULL,
+    in_flow          REAL,
+    main_in_flow     REAL,
+    super_in_flow    REAL,
+    big_in_flow      REAL,
+    mid_in_flow      REAL,
+    sml_in_flow      REAL,
+    main_deal_ratio  REAL,
+    acc_main_in_flow REAL,
+    fetched_at       TEXT NOT NULL,
+    PRIMARY KEY (symbol, trade_date)
+);
+
+-- 17. 富途筹码分布
+CREATE TABLE IF NOT EXISTS futu_chip_distribution (
+    symbol           TEXT NOT NULL,
+    trade_date       TEXT NOT NULL,
+    current_price    REAL,
+    avg_cost         REAL,
+    high_avg_cost    REAL,
+    low_avg_cost     REAL,
+    profit_ratio     REAL,
+    seventy_begin    REAL,
+    seventy_end      REAL,
+    ninety_begin     REAL,
+    ninety_end       REAL,
+    interval_overlap REAL,
+    interpretation   TEXT,
+    fetched_at       TEXT NOT NULL,
+    PRIMARY KEY (symbol, trade_date)
+);
+
+-- 18. 富途卖方分析师一致预期
+CREATE TABLE IF NOT EXISTS futu_analyst_consensus (
+    symbol                 TEXT NOT NULL,
+    as_of_date             TEXT NOT NULL,
+    update_time_str        TEXT,
+    rating                 INTEGER,
+    total                  INTEGER,
+    strong_buy             REAL,
+    buy                    REAL,
+    hold                   REAL,
+    underperform           REAL,
+    sell                   REAL,
+    average_target         REAL,
+    highest_target         REAL,
+    lowest_target          REAL,
+    num_of_target_analysts INTEGER,
+    fetched_at             TEXT NOT NULL,
+    PRIMARY KEY (symbol, as_of_date)
+);
+
+-- 19. 富途港股通南向资金与排名
+CREATE TABLE IF NOT EXISTS futu_stock_connect (
+    symbol            TEXT NOT NULL,
+    trade_date        TEXT NOT NULL,
+    latest_daily_data INTEGER,
+    day_shares        REAL,
+    day_amount        REAL,
+    day_rank          INTEGER,
+    week_shares       REAL,
+    week_amount       REAL,
+    week_rank         INTEGER,
+    month_shares      REAL,
+    month_amount      REAL,
+    month_rank        INTEGER,
+    quarter_shares    REAL,
+    quarter_amount    REAL,
+    quarter_rank      INTEGER,
+    fetched_at        TEXT NOT NULL,
+    PRIMARY KEY (symbol, trade_date)
+);

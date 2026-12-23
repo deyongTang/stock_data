@@ -1423,6 +1423,14 @@ def _fmt_yi(value: float | None) -> str:
     return f"{value / 1e8:.2f}亿"
 
 
+def _fmt_money(value: float | None) -> str:
+    if value is None:
+        return "—"
+    if abs(value) >= 1e8:
+        return f"{value / 1e8:+.2f}亿"
+    return f"{value / 1e4:+.1f}万"
+
+
 def _index_returns(conn: sqlite3.Connection, thscode: str, as_of: str) -> dict | None:
     rows = conn.execute(
         """
@@ -1673,16 +1681,38 @@ def build_prod_brief(
     codes: Sequence[str],
     benchmarks: Sequence[tuple[str, str]],
     gate_report: dict,
+    *,
+    ah_pairs: dict[str, str] | None = None,
+    overseas_peers: Sequence[dict] | None = None,
 ) -> tuple[str, dict]:
-    """基于洁净生产库构建零噪音机构级 Markdown + JSON 双格式投研底稿 v2。"""
+    """基于洁净生产库构建零噪音机构级 Markdown + JSON 双格式投研底稿（自动识别 v2 / v3）。"""
+    from astock.sources.futu_enrich import load_futu_context
+
     plain_codes = list(dict.fromkeys(from_thscode(c) for c in codes))
     as_of = gate_report["latest_trade_date"]
     generated_at = now_local()
 
     code_names: dict[str, str] = {}
+    a_prices_map: dict[str, float] = {}
     for code in plain_codes:
         nrow = conn.execute("SELECT name FROM fuyao_stock_basic WHERE code=?", (code,)).fetchone()
         code_names[code] = nrow["name"] if (nrow and nrow["name"]) else code
+        qrow = conn.execute(
+            "SELECT close FROM fuyao_daily_quote WHERE code=? AND trade_date <= ? ORDER BY trade_date DESC LIMIT 1",
+            (code, as_of),
+        ).fetchone()
+        if qrow and qrow["close"] is not None:
+            a_prices_map[code] = float(qrow["close"])
+
+    futu_ctx = load_futu_context(
+        conn,
+        plain_codes,
+        as_of,
+        ah_pairs=ah_pairs,
+        overseas_peers=overseas_peers,
+        a_prices=a_prices_map,
+    )
+    is_v3 = bool(futu_ctx.get("has_data"))
 
     portfolio_risk = _compute_portfolio_risk(conn, plain_codes, code_names, as_of)
 
@@ -1729,20 +1759,42 @@ def build_prod_brief(
             "exact_boards": exact_boards,
         }
 
+    if is_v3:
+        title_line = "# 生产级盘后投研数据底稿 v3（同花顺扶摇主源 + 富途 OpenAPI 增量补充）"
+        source_line = (
+            "- **数据源与口径**：A 股行情/复权/财报/公告/估值倍数仍 100% 以同花顺扶摇为准；"
+            "富途仅补充原生总股本/流通股本/换手率、主力资金流、筹码分布、分析师一致预期、港股 A+H 与南向资金、海外同行及汇率；"
+            "富途 A 股股息字段已禁用，绝不覆盖扶摇（原始 `null` 显示为 `—`，绝不补零）"
+        )
+        missing_line = (
+            "- **明确未提供项**：扣非归母净利润绝对额（已提供官方扣非加权ROE对照）、"
+            "限售股解禁日历（已提供原生流通股本占比提示）、"
+            "北向个股日频资金流（交易所自 2024 年停止日频披露）均暂未提供；"
+            "宏观政策、产业现货价及解禁明细请由强模型联网核验补充。"
+        )
+    else:
+        title_line = "# 生产级盘后投研数据底稿 v2（同花顺扶摇单一权威源）"
+        source_line = "- **数据源与口径**：100% 同花顺扶摇官方 API（个股日线统一 `forward` 前复权；原始 `null` 显示为 `—`，绝不补零；已剔除所有历史爬虫与泛市场噪音新闻）"
+        missing_line = "- **明确未提供项**：主力资金流、扣非归母净利润绝对额（已提供官方扣非加权ROE对照）、限售股解禁日历（已提供原生流通市值与估算流通占比）均暂未由扶摇外部 API 提供；宏观政策、产业现货价及解禁明细请由强模型联网核验补充。"
+
+    delta_insert_idx = 0
     md: list[str] = [
-        "# 生产级盘后投研数据底稿 v2（同花顺扶摇单一权威源）",
+        title_line,
         "",
         f"- **数据交易日**：`{as_of}`",
         f"- **生成时间**：`{generated_at}`",
-        "- **数据源与口径**：100% 同花顺扶摇官方 API（个股日线统一 `forward` 前复权；原始 `null` 显示为 `—`，绝不补零；已剔除所有历史爬虫与泛市场噪音新闻）",
+        source_line,
         f"- **质量门禁**：`PASSED`（覆盖 {len(plain_codes)} 只个股 + {len(bench_stats)} 个宽基基准）",
-        "- **明确未提供项**：主力资金流、扣非归母净利润绝对额（已提供官方扣非加权ROE对照）、限售股解禁日历（已提供原生流通市值与估算流通占比）均暂未由扶摇外部 API 提供；宏观政策、产业现货价及解禁明细请由强模型联网核验补充。",
+        missing_line,
         "",
+    ]
+    delta_insert_idx = len(md)
+    md.extend([
         "## 一、市场宽基基准对照",
         "",
         "| 指数 | 代码 | 最新收盘 | 当日涨跌 | 5日涨跌 | 20日涨跌 | 60日涨跌 |",
         "|---|---|---:|---:|---:|---:|---:|",
-    ]
+    ])
     for b_code, _ in benchmarks:
         st = bench_stats.get(b_code.strip().upper())
         if not st:
@@ -1785,6 +1837,47 @@ def build_prod_brief(
     else:
         md.append("- 涨停情绪：—（暂无市场情绪统计数据）")
 
+    if is_v3:
+        cross = futu_ctx.get("cross_market") or {}
+        fx_info = cross.get("fx") or {}
+        peers = cross.get("overseas_peers") or []
+        if fx_info or peers:
+            md.append("")
+            md.append("### 跨市场海外映射与汇率快照（富途原生）")
+            md.append("注：美股与汇率在晚间同步时可能处于盘中/连续报价，数据为拉取时点快照。")
+            if fx_info:
+                fx_parts = [
+                    f"`{v['symbol']}` **{v['last_price']:.5f}**（`{v['trade_date']}`）"
+                    for k, v in fx_info.items()
+                    if v.get("last_price") is not None
+                ]
+                if fx_parts:
+                    md.append(f"- **参考汇率**：{'｜'.join(fx_parts)}")
+            if peers:
+                md.append("")
+                md.append(
+                    "| 标的 | 代码 | 映射角色 | 最新价 | 当日涨跌 | 5日涨跌 | 20日涨跌 | 60日涨跌 | PE-TTM | 分析师均值目标价(空间) | 覆盖人数 |"
+                )
+                md.append("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+                for p in peers:
+                    cons = p.get("consensus") or {}
+                    if cons.get("average_target") is not None:
+                        tp_str = f"{cons['average_target']:.2f} ({_fmt_signed(cons.get('upside_pct'))})"
+                    else:
+                        tp_str = "—"
+                    cov_str = (
+                        str(cons["num_of_target_analysts"])
+                        if cons.get("num_of_target_analysts") is not None
+                        else (str(cons["total"]) if cons.get("total") is not None else "—")
+                    )
+                    md.append(
+                        f"| {p['name']} | `{p['symbol']}` | {p.get('role') or '—'} | "
+                        f"{_fmt_num(p.get('last_price'))} | {_fmt_signed(p.get('pct_1d'))} | "
+                        f"{_fmt_signed(p.get('pct_5d'))} | {_fmt_signed(p.get('pct_20d'))} | "
+                        f"{_fmt_signed(p.get('pct_60d'))} | {_fmt_num(p.get('pe_ttm_ratio'))} | "
+                        f"{tp_str} | {cov_str} |"
+                    )
+
     md.append("")
     md.append("## 二、监控池组合风险与相关性矩阵")
     md.append("")
@@ -1823,6 +1916,7 @@ def build_prod_brief(
     md.append("")
 
     payload_stocks: list[dict] = []
+    daily_delta_items: list[dict] = []
 
     for code in plain_codes:
         basic = dict(
@@ -2223,33 +2317,172 @@ def build_prod_brief(
         if rel_parts:
             md.append(f"- **相对基准超额**：{'；'.join(rel_parts)}")
 
+        stock_futu = (futu_ctx.get("stocks") or {}).get(code) if is_v3 else None
+        fu_snap = (stock_futu or {}).get("snapshot") if stock_futu else None
+        fu_cf = (stock_futu or {}).get("capital_flow") if stock_futu else None
+        fu_chip = (stock_futu or {}).get("chip") if stock_futu else None
+        fu_cons = (stock_futu or {}).get("consensus") if stock_futu else None
+        fu_ah = (stock_futu or {}).get("ah_pair") if stock_futu else None
+
+        # A+H 联合 PE-TTM（使用扶摇 ttm_parent_np 计算，避免跨模块循环耦合）
+        if fu_ah and fu_ah.get("ah_total_mcap_cny") is not None and ttm_parent_np is not None and ttm_parent_np > 0:
+            fu_ah["ah_pe_ttm"] = round(fu_ah["ah_total_mcap_cny"] / ttm_parent_np, 2)
+
         cap_parts = []
-        if float_mcap is not None:
-            cap_parts.append(f"流通市值 **{_fmt_yi(float_mcap)}**")
-        if turnover_est_pct is not None:
-            cap_parts.append(f"推算日换手率 **{turnover_est_pct:.2f}%**")
-        if implied_total_mcap_a is not None:
-            cap_parts.append(
-                f"估算A股口径总市值 {_fmt_yi(implied_total_mcap_a)}"
-                + (
-                    f"/流通占比 **{implied_float_ratio_pct:.2f}%**"
-                    if implied_float_ratio_pct is not None
-                    else ""
+        used_float_ratio: float | None = None
+        if fu_snap and (fu_snap.get("issued_shares") or fu_snap.get("outstanding_shares") or fu_snap.get("circular_market_val") or fu_snap.get("total_market_val") or fu_snap.get("turnover_rate")):
+            if fu_snap.get("circular_market_val") is not None:
+                cap_parts.append(f"流通市值 **{_fmt_yi(fu_snap['circular_market_val'])}**（富途原生）")
+            elif float_mcap is not None:
+                cap_parts.append(f"流通市值 **{_fmt_yi(float_mcap)}**")
+            if fu_snap.get("total_market_val") is not None:
+                cap_parts.append(f"总市值 **{_fmt_yi(fu_snap['total_market_val'])}**（富途原生）")
+            if fu_snap.get("turnover_rate") is not None:
+                cap_parts.append(f"日换手率 **{fu_snap['turnover_rate']:.2f}%**（富途原生）")
+            elif turnover_est_pct is not None:
+                cap_parts.append(f"推算日换手率 **{turnover_est_pct:.2f}%**")
+            if fu_snap.get("float_ratio_pct") is not None:
+                used_float_ratio = fu_snap["float_ratio_pct"]
+                cap_parts.append(f"流通股本占比 **{used_float_ratio:.2f}%**（富途原生）")
+            elif implied_total_mcap_a is not None:
+                used_float_ratio = implied_float_ratio_pct
+                cap_parts.append(
+                    f"估算A股口径总市值 {_fmt_yi(implied_total_mcap_a)}"
+                    + (
+                        f"/流通占比 **{implied_float_ratio_pct:.2f}%**"
+                        if implied_float_ratio_pct is not None
+                        else ""
+                    )
+                    + "（基于PE-TTM×滚动归母估算，A+H股需区分港股）"
                 )
-                + "（基于PE-TTM×滚动归母估算，A+H股需区分港股）"
-            )
+        else:
+            if float_mcap is not None:
+                cap_parts.append(f"流通市值 **{_fmt_yi(float_mcap)}**")
+            if turnover_est_pct is not None:
+                cap_parts.append(f"推算日换手率 **{turnover_est_pct:.2f}%**")
+            if implied_total_mcap_a is not None:
+                used_float_ratio = implied_float_ratio_pct
+                cap_parts.append(
+                    f"估算A股口径总市值 {_fmt_yi(implied_total_mcap_a)}"
+                    + (
+                        f"/流通占比 **{implied_float_ratio_pct:.2f}%**"
+                        if implied_float_ratio_pct is not None
+                        else ""
+                    )
+                    + "（基于PE-TTM×滚动归母估算，A+H股需区分港股）"
+                )
         cap_suffix = ("｜" + "｜".join(cap_parts)) if cap_parts else ""
         low_float_note = (
             "｜**低流通盘提示**：流通占比偏低，请核查限售股解禁日历"
-            if (implied_float_ratio_pct is not None and implied_float_ratio_pct < 20.0)
+            if (used_float_ratio is not None and used_float_ratio < 20.0)
+            else ""
+        )
+        ah_cap_note = (
+            "｜A+H 差异请以下方 A+H 联合口径为准"
+            if (fu_ah and fu_ah.get("ah_total_mcap_cny") is not None)
             else ""
         )
         md.append(
             f"- **权威估值快照（`{val['trade_date']}`）**："
             f"PE-TTM **{_fmt_num(val['pe_ttm'])}**｜PE-MRQ {_fmt_num(val['pe_mrq'])}｜"
             f"PB-MRQ **{_fmt_num(val['pb_mrq'])}**｜PS-TTM {_fmt_num(val['ps_ttm'])}｜PCF-TTM {_fmt_num(val['pcf_ttm'])}"
-            f"{cap_suffix}{low_float_note}"
+            f"{cap_suffix}{low_float_note}{ah_cap_note}"
         )
+
+        if fu_ah:
+            hk_snap = fu_ah.get("hk_snapshot") or {}
+            ah_parts = []
+            if hk_snap.get("last_price") is not None:
+                hk_px_str = f"`{fu_ah['hk_symbol']}` **{hk_snap['last_price']:.2f} HKD**"
+                if fu_ah.get("hk_price_cny") is not None and fu_ah.get("fx_hkdcnh") is not None:
+                    hk_px_str += f"（折合 **{fu_ah['hk_price_cny']:.2f} CNY**，汇率 {fu_ah['fx_hkdcnh']:.5f}）"
+                ah_parts.append(hk_px_str)
+            if fu_ah.get("ah_premium_pct") is not None:
+                ah_parts.append(f"A/H 溢价率 **{fu_ah['ah_premium_pct']:+.2f}%**")
+            if fu_ah.get("ah_total_mcap_cny") is not None:
+                ah_mcap_str = f"A+H 联合总市值 **{_fmt_yi(fu_ah['ah_total_mcap_cny'])} CNY**"
+                if fu_ah.get("ah_pe_ttm") is not None:
+                    ah_mcap_str += f" / 联合 PE-TTM **{fu_ah['ah_pe_ttm']:.2f}**"
+                ah_parts.append(ah_mcap_str)
+            sc = fu_ah.get("stock_connect")
+            if sc:
+                sc_seg = []
+                for lbl, k_amt, k_rk in (("日", "day_amount", "day_rank"), ("周", "week_amount", "week_rank"), ("月", "month_amount", "month_rank"), ("季", "quarter_amount", "quarter_rank")):
+                    if sc.get(k_amt) is not None:
+                        rk_s = f"(第{sc[k_rk]}名)" if sc.get(k_rk) is not None else ""
+                        sc_seg.append(f"{lbl}{_fmt_money(sc[k_amt])}{rk_s}")
+                if sc_seg:
+                    ah_parts.append(
+                        f"南向净流入：{' / '.join(sc_seg)}（富途通道统计，非当日十大活跃榜，可能滞后1交易日）"
+                    )
+            hk_cons = fu_ah.get("hk_consensus")
+            if hk_cons and hk_cons.get("average_target") is not None:
+                hk_cov = hk_cons.get("num_of_target_analysts") or hk_cons.get("total")
+                ah_parts.append(
+                    f"港股一致目标价 **{hk_cons['average_target']:.2f} HKD**"
+                    f"（区间 {_fmt_num(hk_cons.get('lowest_target'))}–{_fmt_num(hk_cons.get('highest_target'))}，"
+                    f"{hk_cov if hk_cov is not None else '—'}人）"
+                )
+            if ah_parts:
+                md.append(f"- **A+H 双市场与南向资金对照（富途原生）**：{'｜'.join(ah_parts)}")
+
+        if fu_cf or fu_chip:
+            fc_parts = []
+            if fu_cf and fu_cf.get("day_1"):
+                d1 = fu_cf["day_1"]
+                deal_pct = (
+                    f"（主力成交占比 {d1['main_deal_ratio'] * 100.0:.2f}%）"
+                    if d1.get("main_deal_ratio") is not None
+                    else ""
+                )
+                fc_parts.append(
+                    f"主力净流入(`{d1['trade_date']}`)：1日 **{_fmt_money(d1.get('main_in_flow'))}**{deal_pct} / "
+                    f"{fu_cf['days_5']}日 {_fmt_money(fu_cf.get('sum_5d_main_in_flow'))} / "
+                    f"{fu_cf['days_20']}日 {_fmt_money(fu_cf.get('sum_20d_main_in_flow'))}"
+                )
+                fc_parts.append(
+                    f"分档(当日)：特大{_fmt_money(d1.get('super_in_flow'))} / "
+                    f"大单{_fmt_money(d1.get('big_in_flow'))} / "
+                    f"中单{_fmt_money(d1.get('mid_in_flow'))} / "
+                    f"小单{_fmt_money(d1.get('sml_in_flow'))}"
+                )
+            if fu_chip:
+                chip_segs = [
+                    f"均价 {_fmt_num(fu_chip.get('avg_cost'))}",
+                    f"获利盘均价 {_fmt_num(fu_chip.get('low_avg_cost'))}/套牢盘均价 {_fmt_num(fu_chip.get('high_avg_cost'))}",
+                    f"获利比例 **{_fmt_num(fu_chip.get('profit_ratio'), suffix='%')}**",
+                ]
+                if fu_chip.get("seventy_begin") is not None and fu_chip.get("seventy_end") is not None:
+                    chip_segs.append(f"70%区间 [{fu_chip['seventy_begin']:.2f}, {fu_chip['seventy_end']:.2f}]")
+                if fu_chip.get("ninety_begin") is not None and fu_chip.get("ninety_end") is not None:
+                    chip_segs.append(f"90%区间 [{fu_chip['ninety_begin']:.2f}, {fu_chip['ninety_end']:.2f}]")
+                if fu_chip.get("interval_overlap") is not None:
+                    chip_segs.append(f"重合度 {fu_chip['interval_overlap']:.2f}%")
+                fc_parts.append(f"筹码分布(`{fu_chip['trade_date']}`)：{' / '.join(chip_segs)}")
+            md.append(f"- **资金流与筹码分布（富途原生）**：{'｜'.join(fc_parts)}")
+
+        if fu_cons:
+            cons_parts = []
+            if fu_cons.get("rating") is not None:
+                cons_parts.append(f"综合评级 **{fu_cons['rating']}/5**")
+            if fu_cons.get("total") is not None:
+                dist = []
+                for lbl, k in (("强买", "strong_buy"), ("买入", "buy"), ("持有", "hold"), ("跑输", "underperform"), ("卖出", "sell")):
+                    if fu_cons.get(k) is not None and fu_cons[k] > 0:
+                        dist.append(f"{lbl}{fu_cons[k]:.0f}%")
+                dist_s = f"（{'/'.join(dist)}）" if dist else ""
+                cons_parts.append(f"评级覆盖 {fu_cons['total']}家{dist_s}")
+            if fu_cons.get("average_target") is not None:
+                cons_parts.append(
+                    f"目标价均值 **{fu_cons['average_target']:.2f}**"
+                    f"（隐含空间 **{_fmt_signed(fu_cons.get('upside_pct'))}**，"
+                    f"区间 {_fmt_num(fu_cons.get('lowest_target'))}–{_fmt_num(fu_cons.get('highest_target'))}，"
+                    f"{fu_cons['num_of_target_analysts'] if fu_cons.get('num_of_target_analysts') is not None else '—'}人）"
+                )
+            if fu_cons.get("update_time_str"):
+                cons_parts.append(f"更新 `{fu_cons['update_time_str']}`")
+            if cons_parts:
+                md.append(f"- **卖方分析师一致预期（富途原生）**：{'｜'.join(cons_parts)}")
 
         div_lines = []
         if ttm_dps is not None:
@@ -2400,7 +2633,7 @@ def build_prod_brief(
         md.append("")
 
         vol_info = portfolio_risk["volatility"].get(code, {})
-        payload_stocks.append({
+        stock_payload = {
             "basic": basic,
             "concepts": concepts,
             "latest_quote": dict(latest_q),
@@ -2440,7 +2673,115 @@ def build_prod_brief(
             "quarterly_financials": quarterly_financials,
             "notices": notices,
             "news": news_items,
-        })
+        }
+        if is_v3:
+            stock_payload["futu_enrichment"] = stock_futu
+            prev_q = quotes[-2] if len(quotes) >= 2 else None
+            prev_td = prev_q["trade_date"] if prev_q else None
+            prev_amt = prev_q["amount_yuan"] if prev_q else None
+            curr_amt = latest_q["amount_yuan"]
+            amt_chg_pct = (
+                round((curr_amt / prev_amt - 1.0) * 100.0, 2)
+                if (curr_amt is not None and curr_amt > 0 and prev_amt is not None and prev_amt > 0)
+                else None
+            )
+            if prev_td:
+                new_notices_cnt = conn.execute(
+                    "SELECT COUNT(*) FROM fuyao_notice WHERE code=? AND notice_date > ? AND notice_date <= ?",
+                    (code, prev_td, as_of),
+                ).fetchone()[0]
+            else:
+                new_notices_cnt = conn.execute(
+                    "SELECT COUNT(*) FROM fuyao_notice WHERE code=? AND notice_date = ?",
+                    (code, as_of),
+                ).fetchone()[0]
+            new_news_cnt = conn.execute(
+                "SELECT COUNT(*) FROM fuyao_stock_news WHERE code=? AND substr(publish_time, 1, 10) = ?",
+                (code, as_of),
+            ).fetchone()[0]
+            main_1d = (fu_cf.get("day_1") or {}).get("main_in_flow") if fu_cf else None
+            main_5d = fu_cf.get("sum_5d_main_in_flow") if fu_cf else None
+            pr_val = fu_chip.get("profit_ratio") if fu_chip else None
+            pr_delta = fu_chip.get("profit_ratio_delta_pct") if fu_chip else None
+            pct_chg = latest_q["pct_change"]
+
+            event_tags: list[str] = []
+            if pct_chg is not None and abs(pct_chg) >= 4.0:
+                event_tags.append("大幅波动")
+            if new_notices_cnt > 0:
+                event_tags.append("新官方公告")
+            if anomaly_signal is not None:
+                event_tags.append("盘面异动")
+            if len(lhb_rows) > 0:
+                event_tags.append("龙虎榜")
+            if main_1d is not None and abs(main_1d) >= 1e8:
+                event_tags.append("主力资金≥1亿")
+            if pos_52w_pct is not None and (pos_52w_pct <= 5.0 or pos_52w_pct >= 95.0):
+                event_tags.append("52周极值区")
+
+            daily_delta_items.append({
+                "code": code,
+                "name": basic["name"],
+                "prev_trade_date": prev_td,
+                "close": latest_close,
+                "pct_change": pct_chg,
+                "amount_yuan": curr_amt,
+                "amount_change_pct": amt_chg_pct,
+                "main_in_flow_1d": main_1d,
+                "main_in_flow_5d": main_5d,
+                "profit_ratio": pr_val,
+                "profit_ratio_delta_pct": pr_delta,
+                "new_notices_cnt": int(new_notices_cnt),
+                "new_news_cnt": int(new_news_cnt),
+                "event_tags": event_tags,
+            })
+        payload_stocks.append(stock_payload)
+
+    daily_delta_payload: dict | None = None
+    if is_v3:
+        prev_dates = [it["prev_trade_date"] for it in daily_delta_items if it.get("prev_trade_date")]
+        overall_prev_date = max(prev_dates) if prev_dates else None
+        heading_period = f"`{as_of}` vs `{overall_prev_date}`" if overall_prev_date else f"`{as_of}`"
+        delta_lines: list[str] = [
+            f"## 〇、今日边际变化速览（{heading_period}）",
+            "",
+            "| 标的 | 收盘(日涨跌) | 成交额(较前日) | 当日主力净流入 | 5日主力净流入 | 筹码获利比例(较前日) | 新增公告/资讯 | 边际事件标签 |",
+            "|---|---:|---:|---:|---:|---:|---:|---|",
+        ]
+        focus_parts: list[str] = []
+        for it in daily_delta_items:
+            close_s = f"{_fmt_num(it['close'])} ({_fmt_signed(it['pct_change'])})"
+            amt_s = (
+                f"{_fmt_yi(it['amount_yuan'])} ({_fmt_signed(it['amount_change_pct'])})"
+                if it["amount_yuan"] is not None
+                else "—"
+            )
+            if it["profit_ratio"] is not None:
+                pr_s = f"{it['profit_ratio']:.2f}%"
+                if it["profit_ratio_delta_pct"] is not None:
+                    pr_s += f" ({it['profit_ratio_delta_pct']:+.2f}pp)"
+            else:
+                pr_s = "—"
+            tags_s = " / ".join(it["event_tags"]) if it["event_tags"] else "常规波动"
+            if it["event_tags"]:
+                focus_parts.append(f"{it['name']}({'/'.join(it['event_tags'])})")
+            delta_lines.append(
+                f"| {it['name']}(`{it['code']}`) | {close_s} | {amt_s} | "
+                f"{_fmt_money(it['main_in_flow_1d'])} | {_fmt_money(it['main_in_flow_5d'])} | "
+                f"{pr_s} | {it['new_notices_cnt']} / {it['new_news_cnt']} | {tags_s} |"
+            )
+        delta_lines.append("")
+        if focus_parts:
+            delta_lines.append(f"**重点关注**：{'；'.join(focus_parts)}。")
+        else:
+            delta_lines.append("今日监控池无显著单日事件触发（常规波动）；A 线如无赔率边际变化，允许输出「持有/观望不动」。")
+        delta_lines.append("")
+        md[delta_insert_idx:delta_insert_idx] = delta_lines
+        daily_delta_payload = {
+            "as_of": as_of,
+            "prev_trade_date": overall_prev_date,
+            "items": daily_delta_items,
+        }
 
     if gate_report.get("warnings"):
         md.append("## 四、数据告警与边界提示")
@@ -2449,17 +2790,32 @@ def build_prod_brief(
         md.append("")
 
     markdown_text = "\n".join(md).rstrip() + "\n"
-    json_payload = {
-        "schema_version": "fuyao-prod-brief-v2",
-        "as_of": as_of,
-        "generated_at": generated_at,
-        "source": "同花顺扶摇官方 API（单一源）",
-        "gate": gate_report,
-        "market_sentiment": market_sentiment,
-        "portfolio_risk": portfolio_risk,
-        "benchmarks": bench_stats,
-        "stocks": payload_stocks,
-    }
+    if is_v3:
+        json_payload = {
+            "schema_version": "fuyao-futu-prod-brief-v3",
+            "as_of": as_of,
+            "generated_at": generated_at,
+            "source": "同花顺扶摇官方 API（主源）+ 富途 OpenAPI（增量补充）",
+            "gate": gate_report,
+            "daily_delta": daily_delta_payload,
+            "market_sentiment": market_sentiment,
+            "cross_market": futu_ctx.get("cross_market"),
+            "portfolio_risk": portfolio_risk,
+            "benchmarks": bench_stats,
+            "stocks": payload_stocks,
+        }
+    else:
+        json_payload = {
+            "schema_version": "fuyao-prod-brief-v2",
+            "as_of": as_of,
+            "generated_at": generated_at,
+            "source": "同花顺扶摇官方 API（单一源）",
+            "gate": gate_report,
+            "market_sentiment": market_sentiment,
+            "portfolio_risk": portfolio_risk,
+            "benchmarks": bench_stats,
+            "stocks": payload_stocks,
+        }
     return markdown_text, json_payload
 
 
@@ -2475,6 +2831,9 @@ def publish_prod_brief(
     codes: Sequence[str],
     benchmarks: Sequence[tuple[str, str]],
     out_dir: Path,
+    *,
+    ah_pairs: dict[str, str] | None = None,
+    overseas_peers: Sequence[dict] | None = None,
 ) -> dict:
     """执行强校验门禁；仅当全部硬校验通过时原子发布 Markdown + JSON 简报并记录审计日志。"""
     plain_codes = list(dict.fromkeys(from_thscode(c) for c in codes))
@@ -2501,7 +2860,14 @@ def publish_prod_brief(
         conn.commit()
         raise QualityGateError(gate)
 
-    markdown_text, json_payload = build_prod_brief(conn, plain_codes, benchmarks, gate)
+    markdown_text, json_payload = build_prod_brief(
+        conn,
+        plain_codes,
+        benchmarks,
+        gate,
+        ah_pairs=ah_pairs,
+        overseas_peers=overseas_peers,
+    )
     brief_sha256 = hashlib.sha256(markdown_text.encode("utf-8")).hexdigest()
     json_payload["brief_sha256"] = brief_sha256
 

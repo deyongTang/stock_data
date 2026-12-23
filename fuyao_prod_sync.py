@@ -33,6 +33,8 @@ from astock.sources.fuyao import (
     load_api_key,
     load_base_url,
 )
+from astock.sources.futu import FutuClient
+from astock.sources.futu_enrich import sync_futu_enrichment
 from astock.sources.fuyao_prod import (
     DEFAULT_BENCHMARKS,
     QualityGateError,
@@ -81,6 +83,36 @@ def _load_watch_pool(
     return codes, benchmarks
 
 
+def _load_watch_pool_full(
+    codes_arg: str | None,
+    pool_path: Path,
+) -> tuple[list[str], list[tuple[str, str]], dict[str, str], list[dict]]:
+    codes, benchmarks = _load_watch_pool(codes_arg, pool_path)
+    ah_pairs: dict[str, str] = {}
+    overseas_peers: list[dict] = []
+    if pool_path.is_file():
+        data = json.loads(pool_path.read_text(encoding="utf-8"))
+        raw_ah = data.get("ah_pairs")
+        if isinstance(raw_ah, dict):
+            ah_pairs = {
+                str(k).strip(): str(v).strip()
+                for k, v in raw_ah.items()
+                if str(k).strip() and str(v).strip()
+            }
+        raw_peers = data.get("overseas_peers")
+        if isinstance(raw_peers, list):
+            overseas_peers = [
+                {
+                    "symbol": str(p["symbol"]).strip(),
+                    "name": str(p.get("name") or p["symbol"]).strip(),
+                    "role": str(p.get("role") or "").strip(),
+                }
+                for p in raw_peers
+                if isinstance(p, dict) and p.get("symbol")
+            ]
+    return codes, benchmarks, ah_pairs, overseas_peers
+
+
 def main(argv=None) -> int:
     root = Path(__file__).resolve().parent
     parser = argparse.ArgumentParser(description="同花顺扶摇生产级洁净同步与门禁发布")
@@ -93,6 +125,7 @@ def main(argv=None) -> int:
     parser.add_argument("--check", action="store_true", help="仅检查 API 连通性，不接触数据库")
     parser.add_argument("--validate-only", action="store_true", help="仅运行质量门禁与发布，不调用 API")
     parser.add_argument("--skip-non-trading-day", action="store_true", help="非 A 股交易日跳过同步与发布（退出码 0）")
+    parser.add_argument("--skip-futu", action="store_true", help="跳过富途 OpenAPI 增量补充同步")
     args = parser.parse_args(argv)
 
     try:
@@ -105,7 +138,7 @@ def main(argv=None) -> int:
             print(f"扶摇 API 连通性校验成功（base_url={base_url}, sample={sample}）")
             return 0
 
-        codes, benchmarks = _load_watch_pool(args.codes, args.pool)
+        codes, benchmarks, ah_pairs, overseas_peers = _load_watch_pool_full(args.codes, args.pool)
         conn = init_prod_db(args.db)
         try:
             if not args.validate_only:
@@ -175,7 +208,38 @@ def main(argv=None) -> int:
                         f"（严格过滤泛市场噪音 {news_stats['filtered_out']} 条）"
                     )
 
-            pub = publish_prod_brief(conn, codes, benchmarks, args.out_dir)
+                if not args.skip_futu:
+                    latest_q_row = conn.execute("SELECT MAX(trade_date) FROM fuyao_daily_quote").fetchone()
+                    latest_q_date = latest_q_row[0] if (latest_q_row and latest_q_row[0]) else None
+                    try:
+                        futu_client = FutuClient.from_env()
+                        with conn:
+                            fu_stats = sync_futu_enrichment(
+                                conn,
+                                futu_client,
+                                codes,
+                                ah_pairs=ah_pairs,
+                                overseas_peers=overseas_peers,
+                                as_of=latest_q_date,
+                            )
+                        print(
+                            f"[futu] 快照 {fu_stats['snapshots']} | 资金流 {fu_stats['capital_flows']} | "
+                            f"筹码 {fu_stats['chips']} | 一致预期 {fu_stats['consensus']} | "
+                            f"港股通 {fu_stats['stock_connect']} | 局部跳过 {len(fu_stats['errors'])}"
+                        )
+                        if fu_stats["errors"]:
+                            print("[futu-warn] " + "；".join(fu_stats["errors"][:5]))
+                    except Exception as exc:
+                        print(f"[futu-warn] 富途增量同步不可用，已自动降级继续扶摇发布：{exc}", file=sys.stderr)
+
+            pub = publish_prod_brief(
+                conn,
+                codes,
+                benchmarks,
+                args.out_dir,
+                ah_pairs=ah_pairs,
+                overseas_peers=overseas_peers,
+            )
             print(
                 f"[gate=PASS] 交易日 {pub['latest_trade_date']} | SHA-256={pub['brief_sha256'][:12]} | "
                 f"已原子发布至 {pub['md_path']}"

@@ -16,6 +16,7 @@
 
 ### 当前生产主线（2026-12 同花顺扶摇单一权威源）
 
+- [v2 后续分阶段开发执行计划（M1–M4）](plans/v2-execution-plan-2026-12.md)
 - [系统核心架构与设计图（5张 Mermaid 图）](architecture/system-design.md)
 - [仓库目录说明（2026-12 整理基线）](architecture/repository-layout.md)
 - [2026-12-22 战略讨论纪要、核心共识与双线对照实验规划](plans/llm-advisor-roadmap-2026-12.md)
