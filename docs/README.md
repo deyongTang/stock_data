@@ -21,6 +21,7 @@
 - [2026-12-22 战略讨论纪要、核心共识与双线对照实验规划](plans/llm-advisor-roadmap-2026-12.md)
 - [ADR-0006：同花顺扶摇单一权威源、物理隔离生产库与自包含投研底稿](decisions/ADR-0006-fuyao-single-source-and-llm-dossier.md)
 - [同花顺扶摇生产级数据管线运行与验收手册](operations/fuyao-production-pipeline.md)
+- [2026-12 强模型投研能力横评、三份原报告归档与底稿 v2 蓝图](reviews/2026-12-model-benchmark/README.md)
 - [2026-12-22 强模型分析报告存档与底稿审查记录（GPT 6.3 Astra）](reviews/2026-12-22-gpt63-astra-analysis-and-audit.md)
 
 ### 历史演进与归档文档
