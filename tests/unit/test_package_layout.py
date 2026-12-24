@@ -29,7 +29,7 @@ class PackageLayoutTests(unittest.TestCase):
             f"assert str(schema_path()) == {str(ROOT / 'schema.sql')!r}"
         )
         result = subprocess.run(
-            [sys.executable, "-c", code], cwd="/tmp",
+            [sys.executable, "-c", code], cwd=tempfile.gettempdir(),
             env=clean_env(PYTHONPATH=str(SRC), PYTHONDONTWRITEBYTECODE="1"),
             text=True, capture_output=True, check=False,
         )
@@ -48,7 +48,7 @@ with get_conn() as conn:
     assert conn.execute("SELECT 1").fetchone()[0] == 1
 """
             result = subprocess.run(
-                [sys.executable, "-c", code], cwd="/tmp",
+                [sys.executable, "-c", code], cwd=tempfile.gettempdir(),
                 env=clean_env(
                     PYTHONPATH=str(SRC), ASTOCK_DB_PATH=str(db_path),
                     ASTOCK_SCHEMA_PATH=str(ROOT / "schema.sql"), PYTHONDONTWRITEBYTECODE="1",
@@ -63,7 +63,7 @@ with get_conn() as conn:
             missing = Path(tempdir) / "missing.db"
             result = subprocess.run(
                 [sys.executable, "-c", "from astock.db.connection import get_conn; get_conn().__enter__()"],
-                cwd="/tmp",
+                cwd=tempfile.gettempdir(),
                 env=clean_env(
                     PYTHONPATH=str(SRC), ASTOCK_DB_PATH=str(missing),
                     ASTOCK_SCHEMA_PATH=str(ROOT / "schema.sql"), PYTHONDONTWRITEBYTECODE="1",
@@ -93,13 +93,13 @@ with get_conn() as conn:
             target = temp / "installed"
             install = subprocess.run(
                 [sys.executable, "-m", "pip", "install", "--no-deps", "--no-index", "--target", str(target), str(wheel)],
-                cwd="/tmp", text=True, capture_output=True, check=False,
+                cwd=tempfile.gettempdir(), text=True, capture_output=True, check=False,
             )
             self.assertEqual(install.returncode, 0, install.stderr)
 
             missing_config = subprocess.run(
                 [sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); from astock.config import database_path; database_path()", str(target)],
-                cwd="/tmp", env=clean_env(PYTHONDONTWRITEBYTECODE="1"), text=True, capture_output=True, check=False,
+                cwd=tempfile.gettempdir(), env=clean_env(PYTHONDONTWRITEBYTECODE="1"), text=True, capture_output=True, check=False,
             )
             self.assertNotEqual(missing_config.returncode, 0)
             self.assertIn("ASTOCK_PROJECT_ROOT", missing_config.stderr)
@@ -114,7 +114,7 @@ init_db()
 with get_conn() as conn:
     assert conn.execute('SELECT 1').fetchone()[0] == 1
 """, str(target)],
-                cwd="/tmp",
+                cwd=tempfile.gettempdir(),
                 env=clean_env(ASTOCK_DB_PATH=str(db_path), ASTOCK_SCHEMA_PATH=str(source / "schema.sql"), PYTHONDONTWRITEBYTECODE="1"),
                 text=True, capture_output=True, check=False,
             )

@@ -89,7 +89,8 @@ def main(argv=None) -> int:
     parser.add_argument("--start", default=default_start, help="日线起始日期 YYYY-MM-DD 或 YYYYMMDD")
     parser.add_argument("--end", default=default_end, help="日线结束日期 YYYY-MM-DD 或 YYYYMMDD")
     parser.add_argument("--adjust", choices=("forward", "backward", "none"), default="forward", help="日线复权方式")
-    parser.add_argument("--db", help="SQLite 数据库绝对路径（默认项目根目录 a_stock.db）")
+    parser.add_argument("--db", help="SQLite 数据库绝对路径（默认项目根目录归档库 a_stock.db，写入须显式加 --allow-legacy-db）")
+    parser.add_argument("--allow-legacy-db", action="store_true", help="显式允许写入归档库 a_stock.db（默认禁止误写）")
     parser.add_argument("--only", help="仅执行指定模块，逗号分隔：quotes,valuations,financials,boards,news")
     parser.add_argument("--fin-limit", type=int, default=4, help="每只股票拉取最近 N 期季报（默认 4）")
     parser.add_argument("--check", action="store_true", help="仅检查 API Key 与连通性，不接触数据库")
@@ -127,6 +128,15 @@ def main(argv=None) -> int:
             else:
                 print(brief)
             return 0
+
+        if not args.allow_legacy_db and db_file.resolve() == database_path().resolve():
+            print(
+                f"error: 拒绝默认写入归档库 {db_file}。"
+                "日常生产请使用 fuyao_prod_sync.py；调试请通过 --db /abs/path/to/scratch.db 指定独立库，"
+                "或显式添加 --allow-legacy-db。",
+                file=sys.stderr,
+            )
+            return 1
 
         sections = _parse_only(args.only)
         api_key = load_api_key()

@@ -8,10 +8,18 @@ version = "0.0.0"
 description = "A-share quantitative research data pipeline"
 requires-python = ">=3.10"
 dependencies = [
+    "requests",
+    "cryptography",
     "akshare",
     "pandas",
     "scipy",
 ]
+
+[project.optional-dependencies]
+futu = ["cryptography", "requests"]
+mcp = ["mcp>=1.0,<2"]
+legacy = ["akshare", "anthropic"]
+dev = ["pytest", "ruff"]
 
 [tool.setuptools]
 package-dir = {"" = "src"}

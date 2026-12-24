@@ -1,4 +1,14 @@
-akshare
+# 核心生产运行依赖（同花顺扶摇主线）
+requests
 pandas
-mcp                # MCP server，供Claude Desktop/Claude Code等客户端调用
-anthropic          # 可选：调用Claude API生成评级点评（llm_rating.py用到）
+scipy
+
+# 可选：富途牛牛 OpenAPI 私钥签名增量补充
+cryptography
+
+# 可选：MCP 只读服务（mcp_server.py）
+mcp>=1.0,<2
+
+# 可选：历史归档脚本（legacy/）
+akshare
+anthropic          # 可选：调用 Claude API 生成评级点评（legacy/llm_rating.py）

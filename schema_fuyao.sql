@@ -135,14 +135,18 @@ CREATE INDEX IF NOT EXISTS idx_fuyao_notice_code_date ON fuyao_notice(code, noti
 
 -- 8. 生产同步与数据质量门禁审计日志
 CREATE TABLE IF NOT EXISTS fuyao_sync_run (
-    run_id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_at           TEXT NOT NULL,
-    status           TEXT NOT NULL,
-    scope_codes_json TEXT NOT NULL,
-    gate_passed      INTEGER NOT NULL,
-    gate_report_json TEXT NOT NULL,
-    brief_sha256     TEXT,
-    message          TEXT
+    run_id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_at              TEXT NOT NULL,
+    started_at          TEXT,
+    finished_at         TEXT,
+    duration_ms         INTEGER,
+    expected_trade_date TEXT,
+    status              TEXT NOT NULL,
+    scope_codes_json    TEXT NOT NULL,
+    gate_passed         INTEGER NOT NULL,
+    gate_report_json    TEXT NOT NULL,
+    brief_sha256        TEXT,
+    message             TEXT
 );
 
 -- 9. 除权除息与现金分红记录（官方复权因子接口）
@@ -209,13 +213,14 @@ CREATE TABLE IF NOT EXISTS fuyao_dragon_tiger (
 
 -- 14. 严格高相关个股资讯（标题直指本公司名称或代码，杜绝泛市场噪音）
 CREATE TABLE IF NOT EXISTS fuyao_stock_news (
-    url          TEXT PRIMARY KEY,
+    url          TEXT NOT NULL,
     code         TEXT NOT NULL,
     title        TEXT NOT NULL,
     summary      TEXT,
     publish_time TEXT,
     source       TEXT,
     fetched_at   TEXT NOT NULL,
+    PRIMARY KEY (code, url),
     FOREIGN KEY (code) REFERENCES fuyao_stock_basic(code)
 );
 CREATE INDEX IF NOT EXISTS idx_fuyao_stock_news_code_time ON fuyao_stock_news(code, publish_time DESC);

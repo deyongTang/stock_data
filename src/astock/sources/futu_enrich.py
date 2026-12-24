@@ -545,6 +545,25 @@ def _existing_futu_tables(conn: sqlite3.Connection) -> set[str]:
     return {r[0] for r in rows}
 
 
+def _age_days(trade_date: str | None, as_of: str) -> int | None:
+    if not trade_date or not as_of:
+        return None
+    try:
+        d_td = datetime.fromisoformat(trade_date[:10]).date()
+        d_as = datetime.fromisoformat(as_of[:10]).date()
+    except ValueError:
+        return None
+    return (d_as - d_td).days
+
+
+def _is_market_fresh(market: str, age: int | None) -> bool:
+    if age is None or age < 0:
+        return False
+    if market in ("SH", "SZ", "BJ"):
+        return age == 0
+    return age <= 3
+
+
 def _latest_snapshot(conn: sqlite3.Connection, tables: set[str], symbol: str, as_of: str) -> dict | None:
     if "futu_quote_snapshot" not in tables:
         return None
@@ -575,6 +594,9 @@ def _latest_snapshot(conn: sqlite3.Connection, tables: set[str], symbol: str, as
         if (issued is not None and issued > 0 and outstanding is not None and outstanding > 0)
         else None
     )
+    age = _age_days(out.get("trade_date"), as_of)
+    out["age_days"] = age
+    out["is_fresh"] = _is_market_fresh(_market_of(symbol), age)
     return out
 
 
@@ -695,12 +717,19 @@ def load_futu_context(
     stocks_ctx: dict[str, dict] = {}
     has_stock_data = False
 
+    # 资金流下界：仅看截至 as_of 近 60 个自然日，彻底屏蔽过期历史行
+    try:
+        cf_start_iso = (datetime.fromisoformat(as_of[:10]).date() - timedelta(days=60)).isoformat()
+    except ValueError:
+        cf_start_iso = "0000-01-01"
+
     for raw_code in codes:
         sym = to_futu_symbol(raw_code)
         code = from_futu_symbol(sym)
+        market = _market_of(sym)
         snap = _latest_snapshot(conn, tables, sym, as_of)
 
-        # 资金流最近 20 条
+        # 资金流最近 20 条（限定近 60 个自然日内）
         cf_ctx = None
         if "futu_capital_flow" in tables:
             cf_rows = conn.execute(
@@ -708,11 +737,11 @@ def load_futu_context(
                 SELECT trade_date, in_flow, main_in_flow, super_in_flow,
                        big_in_flow, mid_in_flow, sml_in_flow, main_deal_ratio, acc_main_in_flow
                 FROM futu_capital_flow
-                WHERE symbol=? AND trade_date <= ?
+                WHERE symbol=? AND trade_date >= ? AND trade_date <= ?
                 ORDER BY trade_date DESC
                 LIMIT 20
                 """,
-                (sym, as_of),
+                (sym, cf_start_iso, as_of),
             ).fetchall()
             if cf_rows:
                 day_1 = dict(cf_rows[0])
@@ -720,13 +749,20 @@ def load_futu_context(
                 days_20 = len(cf_rows)
                 vals_5 = [r["main_in_flow"] for r in cf_rows[:days_5] if r["main_in_flow"] is not None]
                 vals_20 = [r["main_in_flow"] for r in cf_rows[:days_20] if r["main_in_flow"] is not None]
+                valid_days_5 = len(vals_5)
+                valid_days_20 = len(vals_20)
+                cf_age = _age_days(day_1["trade_date"], as_of)
                 cf_ctx = {
                     "latest_date": day_1["trade_date"],
+                    "age_days": cf_age,
+                    "is_fresh": _is_market_fresh(market, cf_age),
                     "day_1": day_1,
                     "days_5": days_5,
-                    "sum_5d_main_in_flow": sum(vals_5) if vals_5 else None,
+                    "valid_days_5": valid_days_5,
+                    "sum_5d_main_in_flow": sum(vals_5) if (days_5 == 5 and valid_days_5 == 5) else None,
                     "days_20": days_20,
-                    "sum_20d_main_in_flow": sum(vals_20) if vals_20 else None,
+                    "valid_days_20": valid_days_20,
+                    "sum_20d_main_in_flow": sum(vals_20) if (days_20 == 20 and valid_days_20 == 20) else None,
                 }
 
         # 筹码分布（取近 2 条用于计算 profit_ratio 日环比）
@@ -746,6 +782,9 @@ def load_futu_context(
             ).fetchall()
             if chip_rows:
                 chip_ctx = dict(chip_rows[0])
+                chip_age = _age_days(chip_ctx.get("trade_date"), as_of)
+                chip_ctx["age_days"] = chip_age
+                chip_ctx["is_fresh"] = _is_market_fresh(market, chip_age)
                 prev_chip = dict(chip_rows[1]) if len(chip_rows) >= 2 else None
                 chip_ctx["prev_trade_date"] = prev_chip["trade_date"] if prev_chip else None
                 curr_pr = chip_ctx.get("profit_ratio")

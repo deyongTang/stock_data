@@ -26,8 +26,6 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 import requests
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa
 
 DEFAULT_FUTU_BASE_URL = "https://webapi.futunn.com"
 
@@ -214,6 +212,16 @@ def load_futu_config(env_path: str | Path | None = None) -> dict[str, str]:
     }
 
 
+def _import_crypto():
+    """按需延迟导入 cryptography，避免纯扶摇/离线渲染场景强依赖加密库。"""
+    try:
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa
+    except ImportError as exc:
+        raise FutuAuthError("未安装 cryptography 依赖，请执行 pip install cryptography") from exc
+    return hashes, serialization, ed25519, padding, rsa
+
+
 def load_private_key_from_text(key_text: str, algo: str = "auto"):
     """从私钥字符串加载 Ed25519 / RSA 私钥，返回 `(private_key, resolved_algo)`。
 
@@ -227,6 +235,7 @@ def load_private_key_from_text(key_text: str, algo: str = "auto"):
     if not isinstance(key_text, str) or not key_text.strip():
         raise FutuAuthError("富途私钥内容不能为空")
 
+    _, serialization, ed25519, _, rsa = _import_crypto()
     normalized = key_text.strip().replace("\\n", "\n")
     key = None
 
@@ -289,6 +298,7 @@ def load_private_key(path: str | Path, algo: str = "auto"):
 
 
 def _detect_key_algo(private_key, algo: str = "auto") -> str:
+    _, _, ed25519, _, rsa = _import_crypto()
     expected_algo = _normalize_algo(algo)
     if isinstance(private_key, ed25519.Ed25519PrivateKey):
         resolved = "ed25519"
@@ -333,6 +343,7 @@ def sign_request(
     if resolved_algo == "ed25519":
         signature = private_key.sign(payload)
     else:
+        hashes, _, _, padding, _ = _import_crypto()
         signature = private_key.sign(payload, padding.PKCS1v15(), hashes.SHA256())
     return base64.b64encode(signature).decode("ascii")
 

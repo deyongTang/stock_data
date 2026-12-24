@@ -24,8 +24,12 @@ mcp_server.py - 把A股数据库暴露成MCP工具，供Claude Desktop / Claude 
 Claude会自动调用下面这几个工具函数取数据。
 """
 
+import hashlib
+import json
 import re
+import sqlite3
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
@@ -34,14 +38,26 @@ _SRC_DIR = Path(__file__).resolve().parent / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
-from astock.config import schema_path
-from astock.db.connection import get_conn
-from astock.rating.engine import compute_ratings
-from astock.rating.persistence import save_ratings
+from astock.config import database_path, schema_path
 from astock.sources.fuyao import export_gemini_brief
 from astock.sources.fuyao_prod import default_prod_db_path
 
 mcp = FastMCP("a-stock-db")
+
+
+@contextmanager
+def _open_readonly_conn():
+    """以 SQLite 引擎级只读模式（mode=ro + query_only=ON）打开数据库连接，杜绝任何写操作。"""
+    db_file = database_path()
+    if not db_file.is_file():
+        raise FileNotFoundError(f"数据库不存在：{db_file}")
+    conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only=ON")
+    try:
+        yield conn
+    finally:
+        conn.close()
 
 # 只允许以 SELECT / WITH 开头的只读查询，其他一律拒绝——
 # 这一层校验类似Java里给某个接口加 @PreAuthorize 或者SQL防火墙，
@@ -76,7 +92,7 @@ def run_sql(query: str) -> list:
     if _FORBIDDEN_PATTERN.search(query):
         return [{"error": "查询中包含不允许的关键字（写操作/DDL）"}]
 
-    with get_conn() as conn:
+    with _open_readonly_conn() as conn:
         try:
             rows = conn.execute(query).fetchmany(500)  # 限制最多返回500行，避免一次性拖爆上下文
         except Exception as e:
@@ -90,7 +106,7 @@ def get_stock_snapshot(code: str) -> dict:
     获取某只股票的完整快照：基本信息 + 最新一条行情 + 最新一条财务指标 + 最新评级。
     code: 股票代码，如 600519
     """
-    with get_conn() as conn:
+    with _open_readonly_conn() as conn:
         basic = conn.execute("SELECT * FROM stock_basic WHERE code=?", (code,)).fetchone()
         if not basic:
             return {"error": f"数据库中没有股票 {code}，请先跑 fetch_basic.py 更新基本信息表"}
@@ -147,7 +163,7 @@ def screen_stocks(min_score: float = 60, limit: int = 20) -> list:
     min_score: 最低综合得分（0-100），默认60分（对应B档以上）
     limit: 最多返回多少条，默认20条
     """
-    with get_conn() as conn:
+    with _open_readonly_conn() as conn:
         latest_date = conn.execute("SELECT MAX(rate_date) AS d FROM stock_rating").fetchone()["d"]
         if not latest_date:
             return [{"error": "还没有评级数据，请先跑 rate_stocks.py"}]
@@ -169,7 +185,7 @@ def screen_stocks(min_score: float = 60, limit: int = 20) -> list:
 @mcp.tool()
 def get_price_history(code: str, days: int = 30) -> list:
     """获取某只股票最近N个交易日的行情，用于大模型自己分析走势"""
-    with get_conn() as conn:
+    with _open_readonly_conn() as conn:
         rows = conn.execute(
             "SELECT trade_date, open, close, high, low, volume, pct_change FROM daily_quote "
             "WHERE code=? ORDER BY trade_date DESC LIMIT ?",
@@ -181,7 +197,7 @@ def get_price_history(code: str, days: int = 30) -> list:
 @mcp.tool()
 def get_stock_news(code: str, limit: int = 10) -> list:
     """获取某只股票最近的新闻标题，用于给大模型补充"为什么"这类量化数据回答不了的背景信息"""
-    with get_conn() as conn:
+    with _open_readonly_conn() as conn:
         rows = conn.execute(
             "SELECT title, publish_time, source, url FROM stock_news WHERE code=? "
             "ORDER BY publish_time DESC LIMIT ?",
@@ -193,7 +209,7 @@ def get_stock_news(code: str, limit: int = 10) -> list:
 @mcp.tool()
 def get_stock_notices(code: str, limit: int = 10) -> list:
     """获取某只股票最近的官方公告（source='同花顺公告'）"""
-    with get_conn() as conn:
+    with _open_readonly_conn() as conn:
         rows = conn.execute(
             "SELECT title, publish_time, source, url FROM stock_news "
             "WHERE code=? AND source='同花顺公告' "
@@ -209,14 +225,33 @@ def get_gemini_brief(codes: str, as_of: str = "") -> str:
     code_list = [item.strip() for item in codes.split(",") if item.strip()]
     if not code_list:
         return "错误：codes 不能为空"
-    with get_conn() as conn:
+    with _open_readonly_conn() as conn:
         return export_gemini_brief(conn, code_list, as_of=as_of.strip() or None)
 
 
 @mcp.tool()
 def get_prod_brief() -> str:
-    """读取最近一次通过生产数据质量门禁原子发布的股票分析报告（stock_analysis_report_YYYYMMDD.md）"""
+    """读取最近一次通过生产数据质量门禁原子发布的股票分析报告（优先校验 latest.json 清单与 SHA-256）"""
     prod_dir = Path(__file__).resolve().parent / "reports" / "prod"
+    manifest_path = prod_dir / "latest.json"
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            md_file = manifest.get("md_file")
+            expected_sha = manifest.get("md_sha256")
+            if not md_file or not expected_sha:
+                return "错误：latest.json 清单缺少 md_file 或 md_sha256 字段"
+            target_path = prod_dir / str(md_file)
+            if not target_path.is_file():
+                return f"错误：latest.json 指向的报告文件不存在（{md_file}）"
+            raw_bytes = target_path.read_bytes()
+            actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+            if actual_sha != expected_sha:
+                return f"错误：报告文件摘要校验失败（{md_file}，expected={expected_sha[:12]}, actual={actual_sha[:12]}）"
+            return raw_bytes.decode("utf-8")
+        except (OSError, ValueError, TypeError) as exc:
+            return f"错误：读取 latest.json 清单失败（{exc}）"
+
     reports = sorted(prod_dir.glob("stock_analysis_report_*.md"), key=lambda p: p.name, reverse=True)
     if reports:
         return reports[0].read_text(encoding="utf-8")
@@ -232,24 +267,11 @@ def get_prod_brief() -> str:
 @mcp.tool()
 def get_stock_concepts(code: str) -> list:
     """获取某只股票所属的概念/题材板块标签（如"白酒""AI应用"），用于同类对比和题材归因分析"""
-    with get_conn() as conn:
+    with _open_readonly_conn() as conn:
         rows = conn.execute(
             "SELECT concept_name, source FROM stock_concept WHERE code=?", (code,)
         ).fetchall()
     return [dict(r) for r in rows]
-
-
-@mcp.tool()
-def refresh_ratings() -> dict:
-    """
-    重新跑一遍全市场规则打分（基于数据库里已有的行情+财务数据，不联网抓新数据）。
-    数据量大时可能需要几秒到几十秒。
-    """
-    df = compute_ratings()
-    if df.empty:
-        return {"status": "no_data", "message": "行情或财务数据不足，无法计算评级"}
-    save_ratings(df)
-    return {"status": "ok", "count": len(df), "rate_date": str(df["rate_date"].iloc[0])}
 
 
 if __name__ == "__main__":

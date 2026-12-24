@@ -73,19 +73,42 @@ def default_prod_db_path() -> Path:
 
 
 def is_a_share_trading_day(client: FuyaoClient, target_date: str | date) -> bool:
-    """查询扶摇官方交易日历接口，判断目标日期是否为 A 股交易日。"""
+    """查询扶摇官方交易日历接口，判断目标日期是否为 A 股交易日（结构异常时 fail-closed 抛错）。"""
     norm_d = target_date if isinstance(target_date, date) else _normalize_date(target_date)
     ymd = norm_d.strftime("%Y%m%d")
     data = client.get(
         "/api/a-share/calendar/trading-days",
         params={"start_date": ymd, "end_date": ymd},
     )
+    if not isinstance(data, dict) or not isinstance(data.get("item"), list):
+        raise FuyaoApiError("交易日历接口返回缺少合法 item 列表")
     dates = {
         str(item.get("date")).strip()
-        for item in (data.get("item") or [])
+        for item in data["item"]
         if isinstance(item, dict) and item.get("date") is not None
     }
     return ymd in dates
+
+
+def latest_a_share_trading_day(client: FuyaoClient, target_date: str | date) -> str:
+    """查询截至 target_date 近 20 个自然日内最新的 A 股交易日（返回 YYYY-MM-DD）。"""
+    norm_d = target_date if isinstance(target_date, date) else _normalize_date(target_date)
+    start_ymd = (norm_d - timedelta(days=20)).strftime("%Y%m%d")
+    end_ymd = norm_d.strftime("%Y%m%d")
+    data = client.get(
+        "/api/a-share/calendar/trading-days",
+        params={"start_date": start_ymd, "end_date": end_ymd},
+    )
+    if not isinstance(data, dict) or not isinstance(data.get("item"), list):
+        raise FuyaoApiError("交易日历接口返回缺少合法 item 列表")
+    valid_dates = [
+        _normalize_date(str(item["date"]).strip()).isoformat()
+        for item in data["item"]
+        if isinstance(item, dict) and item.get("date") is not None and str(item["date"]).strip()
+    ]
+    if not valid_dates:
+        raise FuyaoApiError(f"交易日历区间 {start_ymd}–{end_ymd} 未返回任何有效交易日")
+    return max(valid_dates)
 
 
 def _ensure_column(conn: sqlite3.Connection, table: str, column: str, col_type: str) -> None:
@@ -93,6 +116,48 @@ def _ensure_column(conn: sqlite3.Connection, table: str, column: str, col_type: 
     existing = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
     if column not in existing:
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")
+
+
+def _ensure_stock_news_composite_pk(conn: sqlite3.Connection) -> None:
+    """无损将旧版 fuyao_stock_news 单列主键 (url) 迁移至复合主键 (code, url)。"""
+    cols = conn.execute("PRAGMA table_info(fuyao_stock_news)").fetchall()
+    if not cols:
+        return
+    pk_cols = {r[1] for r in cols if int(r[5] or 0) > 0}
+    if pk_cols != {"url"}:
+        return
+    with conn:
+        conn.execute("DROP TABLE IF EXISTS fuyao_stock_news_v2")
+        conn.execute(
+            """
+            CREATE TABLE fuyao_stock_news_v2 (
+                url          TEXT NOT NULL,
+                code         TEXT NOT NULL,
+                title        TEXT NOT NULL,
+                summary      TEXT,
+                publish_time TEXT,
+                source       TEXT,
+                fetched_at   TEXT NOT NULL,
+                PRIMARY KEY (code, url),
+                FOREIGN KEY (code) REFERENCES fuyao_stock_basic(code)
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO fuyao_stock_news_v2 (
+                url, code, title, summary, publish_time, source, fetched_at
+            )
+            SELECT url, code, title, summary, publish_time, source, fetched_at
+            FROM fuyao_stock_news
+            """
+        )
+        conn.execute("DROP TABLE fuyao_stock_news")
+        conn.execute("ALTER TABLE fuyao_stock_news_v2 RENAME TO fuyao_stock_news")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_fuyao_stock_news_code_time "
+            "ON fuyao_stock_news(code, publish_time DESC)"
+        )
 
 
 def init_prod_db(db_path: Path, schema_path: Path | None = None) -> sqlite3.Connection:
@@ -106,6 +171,11 @@ def init_prod_db(db_path: Path, schema_path: Path | None = None) -> sqlite3.Conn
     conn.executescript(schema_file.read_text(encoding="utf-8"))
     _ensure_column(conn, "fuyao_valuation_snapshot", "float_market_cap", "REAL")
     _ensure_column(conn, "fuyao_financial_statement", "roe_deduct_weighted", "REAL")
+    _ensure_column(conn, "fuyao_sync_run", "started_at", "TEXT")
+    _ensure_column(conn, "fuyao_sync_run", "finished_at", "TEXT")
+    _ensure_column(conn, "fuyao_sync_run", "duration_ms", "INTEGER")
+    _ensure_column(conn, "fuyao_sync_run", "expected_trade_date", "TEXT")
+    _ensure_stock_news_composite_pk(conn)
     return conn
 
 
@@ -146,6 +216,8 @@ def sync_prod_corporate_actions(
     thscodes = list(dict.fromkeys(to_thscode(c) for c in codes))
     now = now_local()
     total_rows = 0
+    per_code_rows: dict[str, int] = {from_thscode(t): 0 for t in thscodes}
+    per_code_max_date: dict[str, str | None] = {from_thscode(t): None for t in thscodes}
     skipped: list[str] = []
 
     for ths in thscodes:
@@ -453,7 +525,7 @@ def sync_prod_filtered_news(
                 INSERT INTO fuyao_stock_news (
                     url, code, title, summary, publish_time, source, fetched_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(url) DO NOTHING
+                ON CONFLICT(code, url) DO NOTHING
                 """,
                 (url, code, title, summary, pub_time, source, now),
             )
@@ -582,6 +654,12 @@ def sync_prod_basic_and_boards(
                     ind_name = str(b_name)
                     discovered_industries[ind_code] = ind_name
             if rows:
+                board_codes = [r[1] for r in rows]
+                placeholders = ",".join("?" for _ in board_codes)
+                conn.execute(
+                    f"DELETE FROM fuyao_stock_board WHERE code=? AND board_code NOT IN ({placeholders})",
+                    (code, *board_codes),
+                )
                 conn.executemany(
                     """
                     INSERT INTO fuyao_stock_board (code, board_code, board_name, board_type, updated_at)
@@ -633,6 +711,8 @@ def sync_prod_daily_quotes(
     thscodes = list(dict.fromkeys(to_thscode(c) for c in codes))
     now = now_local()
     total_rows = 0
+    per_code_rows: dict[str, int] = {from_thscode(t): 0 for t in thscodes}
+    per_code_max_date: dict[str, str | None] = {from_thscode(t): None for t in thscodes}
 
     for batch in chunked(thscodes, 10):
         data = client.get(
@@ -708,8 +788,14 @@ def sync_prod_daily_quotes(
                     rows,
                 )
                 total_rows += len(rows)
+                per_code_rows[code] = len(rows)
+                per_code_max_date[code] = max(r[1] for r in rows)
 
-    return {"rows": total_rows}
+    return {
+        "rows": total_rows,
+        "per_code_rows": per_code_rows,
+        "per_code_max_date": per_code_max_date,
+    }
 
 
 def sync_prod_index_quotes(
@@ -821,90 +907,124 @@ def sync_prod_valuations(
     client: FuyaoClient,
     codes: Sequence[str],
 ) -> dict:
-    """同步全部 5 项权威估值快照（PE-TTM/PE-MRQ/PB-MRQ/PS-TTM/PCF-TTM）。"""
+    """逐批同步全部 5 项权威估值快照（PE-TTM/PE-MRQ/PB-MRQ/PS-TTM/PCF-TTM）与竞价流通市值，严格隔离时间戳。"""
     thscodes = list(dict.fromkeys(to_thscode(c) for c in codes))
     now = now_local()
-    val_map: dict[str, dict] = {}
-    price_map: dict[str, dict] = {}
-    auction_map: dict[str, dict] = {}
-    val_ts = price_ts = None
+    written = 0
+    auction_date_mismatch = 0
+    synced_dates: set[str] = set()
 
     for batch in chunked(thscodes, 100):
         v_data = client.get("/api/a-share/valuations/snapshot", params={"thscodes": ",".join(batch)})
-        if v_data.get("timestamp") is not None:
-            val_ts = int(v_data["timestamp"])
-        for item in v_data.get("item") or []:
-            if isinstance(item, dict) and item.get("thscode"):
-                val_map[str(item["thscode"]).upper()] = item
+        v_items = [
+            item for item in (v_data.get("item") or [])
+            if isinstance(item, dict) and item.get("thscode")
+        ]
+        if not v_items:
+            continue
+        raw_v_ts = v_data.get("timestamp")
+        if raw_v_ts is None:
+            raise FuyaoApiError("估值快照返回非空 item 但缺少有效 timestamp")
+        try:
+            v_ts = int(raw_v_ts)
+        except (TypeError, ValueError) as exc:
+            raise FuyaoApiError(f"估值快照 timestamp 非法：{raw_v_ts!r}") from exc
+        v_date = ms_to_date(v_ts)
+        v_quote_time = ms_to_compact_time(v_ts)
+        val_map = {str(item["thscode"]).upper(): item for item in v_items}
 
         p_data = client.get("/api/a-share/prices/snapshot", params={"thscodes": ",".join(batch)})
-        if p_data.get("timestamp") is not None:
-            price_ts = int(p_data["timestamp"])
-        for item in p_data.get("item") or []:
-            if isinstance(item, dict) and item.get("thscode"):
-                price_map[str(item["thscode"]).upper()] = item
+        p_items = [
+            item for item in (p_data.get("item") or [])
+            if isinstance(item, dict) and item.get("thscode")
+        ]
+        price_map: dict[str, dict] = {}
+        if p_items:
+            raw_p_ts = p_data.get("timestamp")
+            if raw_p_ts is not None:
+                try:
+                    p_date = ms_to_date(int(raw_p_ts))
+                except (TypeError, ValueError) as exc:
+                    raise FuyaoApiError(f"价格快照 timestamp 非法：{raw_p_ts!r}") from exc
+                if p_date != v_date:
+                    raise FuyaoApiError(
+                        f"估值快照日期({v_date})与价格快照日期({p_date})不一致，拒绝混写"
+                    )
+            price_map = {str(item["thscode"]).upper(): item for item in p_items}
 
+        auction_map: dict[str, dict] = {}
         try:
             a_data = client.get(
                 "/api/a-share/auction/snapshot",
                 params={"thscodes": ",".join(batch), "stage": "final"},
             )
-            for item in a_data.get("item") or []:
-                if isinstance(item, dict) and item.get("thscode"):
-                    auction_map[str(item["thscode"]).upper()] = item
+            a_items = [
+                item for item in (a_data.get("item") or [])
+                if isinstance(item, dict) and item.get("thscode")
+            ]
+            if a_items:
+                raw_a_ts = a_data.get("timestamp")
+                a_date = None
+                if raw_a_ts is not None:
+                    try:
+                        a_date = ms_to_date(int(raw_a_ts))
+                    except (TypeError, ValueError):
+                        a_date = None
+                if a_date is not None and a_date != v_date:
+                    auction_date_mismatch += 1
+                else:
+                    auction_map = {str(item["thscode"]).upper(): item for item in a_items}
         except FuyaoApiError as exc:
             if exc.code not in (3001, 3002, 3004):
                 raise
 
-    ref_ts = price_ts or val_ts
-    written = 0
-    if ref_ts is None:
-        return {"rows": 0}
+        for ths in batch:
+            v = val_map.get(ths)
+            if not v:
+                continue
+            code = from_thscode(ths)
+            p = price_map.get(ths) or {}
+            a = auction_map.get(ths) or {}
+            conn.execute(
+                """
+                INSERT INTO fuyao_valuation_snapshot (
+                    code, trade_date, quote_time, close,
+                    pe_ttm, pe_mrq, pb_mrq, ps_ttm, pcf_ttm, float_market_cap, fetched_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(code, trade_date) DO UPDATE SET
+                    quote_time=excluded.quote_time,
+                    close=COALESCE(excluded.close, fuyao_valuation_snapshot.close),
+                    pe_ttm=excluded.pe_ttm,
+                    pe_mrq=excluded.pe_mrq,
+                    pb_mrq=excluded.pb_mrq,
+                    ps_ttm=excluded.ps_ttm,
+                    pcf_ttm=excluded.pcf_ttm,
+                    float_market_cap=COALESCE(excluded.float_market_cap, fuyao_valuation_snapshot.float_market_cap),
+                    fetched_at=excluded.fetched_at
+                """,
+                (
+                    code,
+                    v_date,
+                    v_quote_time,
+                    _to_float_or_none(p.get("last_price")),
+                    _to_float_or_none(v.get("pe_ttm")),
+                    _to_float_or_none(v.get("pe_mrq")),
+                    _to_float_or_none(v.get("pb_mrq")),
+                    _to_float_or_none(v.get("ps_ttm")),
+                    _to_float_or_none(v.get("pcf_ttm")),
+                    _to_float_or_none(a.get("float_market_cap")),
+                    now,
+                ),
+            )
+            written += 1
+            synced_dates.add(v_date)
 
-    trade_date = ms_to_date(ref_ts)
-    quote_time = ms_to_compact_time(ref_ts)
-
-    for ths in thscodes:
-        v = val_map.get(ths)
-        if not v:
-            continue
-        code = from_thscode(ths)
-        p = price_map.get(ths) or {}
-        a = auction_map.get(ths) or {}
-        conn.execute(
-            """
-            INSERT INTO fuyao_valuation_snapshot (
-                code, trade_date, quote_time, close,
-                pe_ttm, pe_mrq, pb_mrq, ps_ttm, pcf_ttm, float_market_cap, fetched_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(code, trade_date) DO UPDATE SET
-                quote_time=excluded.quote_time,
-                close=COALESCE(excluded.close, fuyao_valuation_snapshot.close),
-                pe_ttm=excluded.pe_ttm,
-                pe_mrq=excluded.pe_mrq,
-                pb_mrq=excluded.pb_mrq,
-                ps_ttm=excluded.ps_ttm,
-                pcf_ttm=excluded.pcf_ttm,
-                float_market_cap=COALESCE(excluded.float_market_cap, fuyao_valuation_snapshot.float_market_cap),
-                fetched_at=excluded.fetched_at
-            """,
-            (
-                code,
-                trade_date,
-                quote_time,
-                _to_float_or_none(p.get("last_price")),
-                _to_float_or_none(v.get("pe_ttm")),
-                _to_float_or_none(v.get("pe_mrq")),
-                _to_float_or_none(v.get("pb_mrq")),
-                _to_float_or_none(v.get("ps_ttm")),
-                _to_float_or_none(v.get("pcf_ttm")),
-                _to_float_or_none(a.get("float_market_cap")),
-                now,
-            ),
-        )
-        written += 1
-
-    return {"rows": written, "trade_date": trade_date}
+    trade_date_out = max(synced_dates) if synced_dates else None
+    return {
+        "rows": written,
+        "trade_date": trade_date_out,
+        "auction_date_mismatch": auction_date_mismatch,
+    }
 
 
 def sync_prod_financials(
@@ -1245,6 +1365,9 @@ def validate_prod_snapshot(
     conn: sqlite3.Connection,
     codes: Sequence[str],
     benchmarks: Sequence[tuple[str, str]] = DEFAULT_BENCHMARKS,
+    *,
+    expected_trade_date: str | None = None,
+    as_of: str | None = None,
 ) -> dict:
     """生产发布前强校验门禁（Fail-Closed）。任何 errors 非空即阻断发布。"""
     plain_codes = list(dict.fromkeys(from_thscode(c) for c in codes))
@@ -1253,8 +1376,14 @@ def validate_prod_snapshot(
     per_stock: dict[str, dict] = {}
     stock_latest_dates: dict[str, str] = {}
 
+    norm_expected = _normalize_date(expected_trade_date).isoformat() if expected_trade_date else None
+    norm_as_of = _normalize_date(as_of).isoformat() if as_of else None
+    cutoff = norm_as_of or norm_expected
+
     if not plain_codes:
         errors.append("监控股票池为空")
+    if not benchmarks:
+        errors.append("缺少必选宽基基准配置（benchmarks 不能为空）")
 
     for code in plain_codes:
         info: dict[str, object] = {}
@@ -1270,15 +1399,26 @@ def validate_prod_snapshot(
         info["industry_code"] = basic["industry_code"]
         info["industry_name"] = basic["industry_name"]
 
-        quotes = conn.execute(
-            """
-            SELECT trade_date, open, close, high, low, volume_shares, amount_yuan, adjust
-            FROM fuyao_daily_quote
-            WHERE code=?
-            ORDER BY trade_date ASC
-            """,
-            (code,),
-        ).fetchall()
+        if cutoff:
+            quotes = conn.execute(
+                """
+                SELECT trade_date, open, close, high, low, volume_shares, amount_yuan, adjust
+                FROM fuyao_daily_quote
+                WHERE code=? AND trade_date <= ?
+                ORDER BY trade_date ASC
+                """,
+                (code, cutoff),
+            ).fetchall()
+        else:
+            quotes = conn.execute(
+                """
+                SELECT trade_date, open, close, high, low, volume_shares, amount_yuan, adjust
+                FROM fuyao_daily_quote
+                WHERE code=?
+                ORDER BY trade_date ASC
+                """,
+                (code,),
+            ).fetchall()
         if not quotes:
             errors.append(f"{code}({basic['name']}): 缺少日线行情")
             per_stock[code] = info
@@ -1304,57 +1444,119 @@ def validate_prod_snapshot(
         stock_latest_dates[code] = latest_q_date
         info["quote_days"] = len(quotes)
         info["latest_quote_date"] = latest_q_date
+        per_stock[code] = info
 
-        fin_rows = conn.execute(
-            "SELECT report_date, disclosure_date, operating_income, parent_net_profit, act_cash_flow_net "
-            "FROM fuyao_financial_statement WHERE code=? ORDER BY report_date DESC",
-            (code,),
-        ).fetchall()
+    latest_trade_date = max(stock_latest_dates.values()) if stock_latest_dates else None
+    eff_as_of = cutoff or latest_trade_date
+
+    # 基于 eff_as_of 硬过滤校验财报与公告（严防未来信息前视泄漏）
+    for code in plain_codes:
+        info = per_stock.get(code)
+        if not info or info.get("status") == "missing_basic":
+            continue
+        name = info.get("name", code)
+
+        if eff_as_of:
+            fin_rows = conn.execute(
+                """
+                SELECT report_date, disclosure_date, operating_income, parent_net_profit, act_cash_flow_net, assets_total
+                FROM fuyao_financial_statement
+                WHERE code=? AND report_date <= ? AND (disclosure_date IS NULL OR disclosure_date <= ?)
+                ORDER BY report_date DESC
+                """,
+                (code, eff_as_of, eff_as_of),
+            ).fetchall()
+        else:
+            fin_rows = conn.execute(
+                "SELECT report_date, disclosure_date, operating_income, parent_net_profit, act_cash_flow_net, assets_total "
+                "FROM fuyao_financial_statement WHERE code=? ORDER BY report_date DESC",
+                (code,),
+            ).fetchall()
+
         if not fin_rows:
-            errors.append(f"{code}({basic['name']}): 缺少官方财务报表记录")
+            errors.append(f"{code}({name}): 缺少官方财务报表记录")
         else:
             info["financial_periods"] = len(fin_rows)
             info["latest_report_date"] = fin_rows[0]["report_date"]
-            for fr in fin_rows:
-                if fr["disclosure_date"] and fr["disclosure_date"] < fr["report_date"]:
+            for idx, fr in enumerate(fin_rows):
+                if fr["disclosure_date"] is None:
+                    warnings.append(f"{code}({name}): 财报期 {fr['report_date']} 缺少披露日（disclosure_date）")
+                elif fr["disclosure_date"] < fr["report_date"]:
                     errors.append(
                         f"{code}: 财报披露日({fr['disclosure_date']})早于报告期末({fr['report_date']})"
                     )
-                for field in ("operating_income", "parent_net_profit", "act_cash_flow_net"):
+                vals_core = (fr["operating_income"], fr["parent_net_profit"], fr["act_cash_flow_net"])
+                assets_total = fr["assets_total"]
+                if all(v is None for v in vals_core):
+                    if idx == 0:
+                        errors.append(f"{code}({name}): 财报期 {fr['report_date']} 核心财务字段全为空")
+                    elif assets_total is None:
+                        errors.append(f"{code}({name}): 财报期 {fr['report_date']} 核心财务字段全为空")
+                    else:
+                        warnings.append(
+                            f"{code}({name}): 历史财报期 {fr['report_date']} 仅含资产负债表数据（利润/现金流为空，疑似招股尾部期）"
+                        )
+                for field in ("operating_income", "parent_net_profit", "act_cash_flow_net", "assets_total"):
                     val = fr[field]
                     if val is not None and not math.isfinite(val):
                         errors.append(f"{code}: 财报字段 {field} 存在非法非有限数值")
 
-        notice_cnt = conn.execute(
-            "SELECT COUNT(*), SUM(CASE WHEN interpretation_text IS NOT NULL THEN 1 ELSE 0 END) "
-            "FROM fuyao_notice WHERE code=?",
-            (code,),
-        ).fetchone()
+        if eff_as_of:
+            notice_cnt = conn.execute(
+                """
+                SELECT COUNT(*), SUM(CASE WHEN interpretation_text IS NOT NULL THEN 1 ELSE 0 END)
+                FROM fuyao_notice
+                WHERE code=? AND notice_date IS NOT NULL AND notice_date <= ?
+                """,
+                (code, eff_as_of),
+            ).fetchone()
+        else:
+            notice_cnt = conn.execute(
+                "SELECT COUNT(*), SUM(CASE WHEN interpretation_text IS NOT NULL THEN 1 ELSE 0 END) "
+                "FROM fuyao_notice WHERE code=?",
+                (code,),
+            ).fetchone()
         info["notices"] = notice_cnt[0]
         info["notices_interpreted"] = notice_cnt[1] or 0
         if notice_cnt[0] == 0:
-            warnings.append(f"{code}({basic['name']}): 未获取到近期官方公告")
+            warnings.append(f"{code}({name}): 未获取到近期官方公告")
         elif info["notices_interpreted"] == 0:
-            warnings.append(f"{code}({basic['name']}): 暂无含结构化解读的官方公告")
-
-        per_stock[code] = info
-
-    latest_trade_date = max(stock_latest_dates.values()) if stock_latest_dates else None
+            warnings.append(f"{code}({name}): 暂无含结构化解读的官方公告")
 
     if latest_trade_date:
+        if norm_expected and latest_trade_date != norm_expected:
+            errors.append(
+                f"监控池最新交易日({latest_trade_date})未达到目标交易日({norm_expected})（疑似上游停更或抓取为空）"
+            )
+
         for code, d in stock_latest_dates.items():
             if d != latest_trade_date:
                 errors.append(
                     f"{code}: 最新行情日期({d})与监控池最新交易日({latest_trade_date})不一致（疑似缺数或停牌）"
                 )
 
-        # 估值快照日期必须对齐最新交易日
+        # 估值快照日期必须对齐最新交易日，且所有数值列必须有限
         for code in plain_codes:
-            snap = conn.execute(
-                "SELECT trade_date, pe_ttm, pb_mrq FROM fuyao_valuation_snapshot "
-                "WHERE code=? ORDER BY trade_date DESC LIMIT 1",
-                (code,),
-            ).fetchone()
+            if cutoff:
+                snap = conn.execute(
+                    """
+                    SELECT trade_date, close, pe_ttm, pe_mrq, pb_mrq, ps_ttm, pcf_ttm, float_market_cap
+                    FROM fuyao_valuation_snapshot
+                    WHERE code=? AND trade_date <= ?
+                    ORDER BY trade_date DESC LIMIT 1
+                    """,
+                    (code, cutoff),
+                ).fetchone()
+            else:
+                snap = conn.execute(
+                    """
+                    SELECT trade_date, close, pe_ttm, pe_mrq, pb_mrq, ps_ttm, pcf_ttm, float_market_cap
+                    FROM fuyao_valuation_snapshot
+                    WHERE code=?
+                    ORDER BY trade_date DESC LIMIT 1
+                    """,
+                    (code,),
+                ).fetchone()
             if snap is None:
                 errors.append(f"{code}: 缺少估值快照")
             elif snap["trade_date"] != latest_trade_date:
@@ -1362,6 +1564,10 @@ def validate_prod_snapshot(
                     f"{code}: 估值快照日期({snap['trade_date']})与最新交易日({latest_trade_date})不对齐"
                 )
             else:
+                for v_field in ("close", "pe_ttm", "pe_mrq", "pb_mrq", "ps_ttm", "pcf_ttm", "float_market_cap"):
+                    v_val = snap[v_field]
+                    if v_val is not None and not math.isfinite(v_val):
+                        errors.append(f"{code}: 估值快照字段 {v_field} 存在非法非有限数值")
                 if snap["pe_ttm"] is None or snap["pb_mrq"] is None:
                     warnings.append(f"{code}: 估值快照部分指标为上游空值（已原样保留）")
 
@@ -1369,11 +1575,19 @@ def validate_prod_snapshot(
         for b_code, b_name in benchmarks:
             b_ths = b_code.strip().upper()
             row = conn.execute(
-                "SELECT trade_date FROM fuyao_index_quote WHERE thscode=? AND trade_date=?",
+                "SELECT trade_date, open, close, high, low FROM fuyao_index_quote WHERE thscode=? AND trade_date=?",
                 (b_ths, latest_trade_date),
             ).fetchone()
             if row is None:
                 errors.append(f"基准指数 {b_name}({b_ths}) 缺少 {latest_trade_date} 日线行情")
+            else:
+                bc, bo, bh, bl = row["close"], row["open"], row["high"], row["low"]
+                if not _is_finite_pos(bc):
+                    errors.append(f"基准指数 {b_name}({b_ths}) 在 {latest_trade_date} 收盘价异常（{bc!r}）")
+                elif any(x is not None and not _is_finite_pos(x) for x in (bo, bh, bl)):
+                    errors.append(f"基准指数 {b_name}({b_ths}) 在 {latest_trade_date} 存在非正/非有限 OHLC 值")
+                elif bh is not None and bl is not None and (bl > bh or bl > bc or bc > bh):
+                    errors.append(f"基准指数 {b_name}({b_ths}) 在 {latest_trade_date} 存在异常 OHLC 关系")
 
         # 同花顺行业指数为 best-effort（缺失记 warning，不阻断宽基）
         for code, info in per_stock.items():
@@ -1399,6 +1613,8 @@ def validate_prod_snapshot(
     return {
         "passed": len(errors) == 0,
         "latest_trade_date": latest_trade_date,
+        "expected_trade_date": norm_expected,
+        "as_of": eff_as_of,
         "errors": errors,
         "warnings": warnings,
         "per_stock": per_stock,
@@ -1438,15 +1654,21 @@ def _index_returns(conn: sqlite3.Connection, thscode: str, as_of: str) -> dict |
         FROM fuyao_index_quote
         WHERE thscode=? AND trade_date <= ?
         ORDER BY trade_date DESC
-        LIMIT 65
+        LIMIT 260
         """,
         (thscode, as_of),
     ).fetchall()
     if not rows:
         return None
     rows = list(reversed(rows))
-    closes = [r["close"] for r in rows if r["close"] is not None]
+    valid_rows = [(r["trade_date"], r["close"]) for r in rows if r["close"] is not None]
+    closes = [c for _, c in valid_rows]
+    close_by_date = {d: c for d, c in valid_rows}
     latest = rows[-1]
+    ret_dates: dict[str, tuple[str, str]] = {}
+    for lag in (5, 20, 60, 120, 250):
+        if len(valid_rows) > lag:
+            ret_dates[str(lag)] = (valid_rows[-(lag + 1)][0], valid_rows[-1][0])
     return {
         "thscode": thscode,
         "name": latest["index_name"],
@@ -1456,7 +1678,35 @@ def _index_returns(conn: sqlite3.Connection, thscode: str, as_of: str) -> dict |
         "ret_5d": _calc_return(closes, 5),
         "ret_20d": _calc_return(closes, 20),
         "ret_60d": _calc_return(closes, 60),
+        "ret_120d": _calc_return(closes, 120),
+        "ret_250d": _calc_return(closes, 250),
+        "ret_dates": ret_dates,
+        "close_by_date": close_by_date,
     }
+
+
+def _aligned_excess(
+    stock_close_by_date: dict[str, float],
+    stock_end_date: str,
+    bench_stats: dict | None,
+    window: int,
+) -> float | None:
+    """严格按基准交易日区间 (start_d, end_d) 计算对齐超额收益；缺口或滞后返回 None。"""
+    if not bench_stats or bench_stats.get("trade_date") != stock_end_date:
+        return None
+    span = (bench_stats.get("ret_dates") or {}).get(str(window))
+    if not span:
+        return None
+    start_d, end_d = span
+    if end_d != stock_end_date:
+        return None
+    s_start = stock_close_by_date.get(start_d)
+    s_end = stock_close_by_date.get(end_d)
+    bench_ret = bench_stats.get(f"ret_{window}d")
+    if s_start is None or s_end is None or s_start <= 0 or s_end <= 0 or bench_ret is None:
+        return None
+    stock_ret = (s_end / s_start - 1.0) * 100.0
+    return stock_ret - bench_ret
 
 
 def _excess(stock_ret: float | None, bench_ret: float | None) -> float | None:
@@ -1526,11 +1776,15 @@ def _compute_portfolio_risk(
                 prev_close = c
         returns_by_code[code] = ret_map
         ret_vals = [ret_map[d] for d in sorted(ret_map.keys())]
-        vol_20 = _sample_std_pct(ret_vals[-20:])
-        vol_60 = _sample_std_pct(ret_vals[-60:])
+        n_ret = len(ret_vals)
+        vol_20 = _sample_std_pct(ret_vals[-20:]) if n_ret >= 20 else None
+        vol_60 = _sample_std_pct(ret_vals[-60:]) if n_ret >= 60 else None
         volatility[code] = {
             "vol_20d_pct": round(vol_20, 4) if vol_20 is not None else None,
             "vol_60d_pct": round(vol_60, 4) if vol_60 is not None else None,
+            "vol_20d_samples": min(n_ret, 20),
+            "vol_60d_samples": min(n_ret, 60),
+            "return_samples": n_ret,
         }
 
     corr_20d: dict[str, dict[str, float | None]] = {}
@@ -1684,6 +1938,7 @@ def build_prod_brief(
     *,
     ah_pairs: dict[str, str] | None = None,
     overseas_peers: Sequence[dict] | None = None,
+    use_futu: bool = True,
 ) -> tuple[str, dict]:
     """基于洁净生产库构建零噪音机构级 Markdown + JSON 双格式投研底稿（自动识别 v2 / v3）。"""
     from astock.sources.futu_enrich import load_futu_context
@@ -1704,15 +1959,23 @@ def build_prod_brief(
         if qrow and qrow["close"] is not None:
             a_prices_map[code] = float(qrow["close"])
 
-    futu_ctx = load_futu_context(
-        conn,
-        plain_codes,
-        as_of,
-        ah_pairs=ah_pairs,
-        overseas_peers=overseas_peers,
-        a_prices=a_prices_map,
-    )
+    if use_futu:
+        futu_ctx = load_futu_context(
+            conn,
+            plain_codes,
+            as_of,
+            ah_pairs=ah_pairs,
+            overseas_peers=overseas_peers,
+            a_prices=a_prices_map,
+        )
+    else:
+        futu_ctx = {
+            "has_data": False,
+            "stocks": {},
+            "cross_market": {"fx": {}, "overseas_peers": []},
+        }
     is_v3 = bool(futu_ctx.get("has_data"))
+    stale_warnings: list[str] = []
 
     portfolio_risk = _compute_portfolio_risk(conn, plain_codes, code_names, as_of)
 
@@ -1945,13 +2208,33 @@ def build_prod_brief(
         ).fetchall()
         quotes = list(reversed(quotes))
         latest_q = quotes[-1]
+        latest_q_date = latest_q["trade_date"]
         latest_close = latest_q["close"]
         closes = [q["close"] for q in quotes if q["close"] is not None]
-        r5 = _calc_return(closes, 5)
-        r20 = _calc_return(closes, 20)
-        r60 = _calc_return(closes, 60)
-        r120 = _calc_return(closes, 120)
-        r250 = _calc_return(closes, 250)
+        stock_close_by_date = {q["trade_date"]: q["close"] for q in quotes if q["close"] is not None}
+
+        # 收益窗口优先按主宽基交易日历对齐；若宽基历史不足则回退个股自身窗口
+        def _aligned_stock_ret(lag: int) -> float | None:
+            ref_bench = hs300 if (hs300 and (hs300.get("ret_dates") or {}).get(str(lag))) else None
+            if ref_bench is None:
+                for b_st in bench_stats.values():
+                    if b_st.get("trade_date") == latest_q_date and (b_st.get("ret_dates") or {}).get(str(lag)):
+                        ref_bench = b_st
+                        break
+            if ref_bench and ref_bench.get("trade_date") == latest_q_date:
+                start_d, end_d = ref_bench["ret_dates"][str(lag)]
+                s_start = stock_close_by_date.get(start_d)
+                s_end = stock_close_by_date.get(end_d)
+                if s_start is None or s_end is None or s_start <= 0 or s_end <= 0:
+                    return None
+                return (s_end / s_start - 1.0) * 100.0
+            return _calc_return(closes, lag)
+
+        r5 = _aligned_stock_ret(5)
+        r20 = _aligned_stock_ret(20)
+        r60 = _aligned_stock_ret(60)
+        r120 = _aligned_stock_ret(120)
+        r250 = _aligned_stock_ret(250)
         mdd20 = _calc_max_drawdown(closes, 20)
         ma20 = _calc_ma(closes, 20)
         ma60 = _calc_ma(closes, 60)
@@ -1986,7 +2269,7 @@ def build_prod_brief(
             ).fetchone()
         )
 
-        # 全部已同步财报（Markdown 展示最近 6 期，JSON 保留全部）
+        # 全部已同步财报（硬过滤 report_date 与 disclosure_date <= as_of，杜绝前视泄漏）
         fins_all = [
             dict(r)
             for r in conn.execute(
@@ -1998,10 +2281,10 @@ def build_prod_brief(
                        roe_weighted, roe_deduct_weighted, gross_margin, net_margin, debt_ratio,
                        revenue_yoy, net_profit_yoy, current_ratio
                 FROM fuyao_financial_statement
-                WHERE code=?
+                WHERE code=? AND report_date <= ? AND (disclosure_date IS NULL OR disclosure_date <= ?)
                 ORDER BY report_date DESC
                 """,
-                (code,),
+                (code, as_of, as_of),
             ).fetchall()
         ]
         fins_by_date = {f["report_date"]: f for f in fins_all}
@@ -2158,26 +2441,26 @@ def build_prod_brief(
                     }
                 break
 
-        # 最多 6 条公告：优先最近 3 条有结构化解读 + 最近 3 条最新公告，去重后按日期倒序
+        # 最多 6 条公告（硬过滤 notice_date <= as_of）：优先最近 3 条有结构化解读 + 最近 3 条最新公告
         interp_notices = conn.execute(
             """
             SELECT seq, title, notice_date, notice_type, report_period, interpretation_text, pc_url
             FROM fuyao_notice
-            WHERE code=? AND interpretation_text IS NOT NULL
+            WHERE code=? AND notice_date IS NOT NULL AND notice_date <= ? AND interpretation_text IS NOT NULL
             ORDER BY notice_date DESC, seq DESC
             LIMIT 3
             """,
-            (code,),
+            (code, as_of),
         ).fetchall()
         recent_notices = conn.execute(
             """
             SELECT seq, title, notice_date, notice_type, report_period, interpretation_text, pc_url
             FROM fuyao_notice
-            WHERE code=?
+            WHERE code=? AND notice_date IS NOT NULL AND notice_date <= ?
             ORDER BY notice_date DESC, seq DESC
             LIMIT 6
             """,
-            (code,),
+            (code, as_of),
         ).fetchall()
         notice_by_seq: dict[str, dict] = {}
         for r in interp_notices:
@@ -2263,11 +2546,11 @@ def build_prod_brief(
                 """
                 SELECT url, title, summary, publish_time, source
                 FROM fuyao_stock_news
-                WHERE code=?
+                WHERE code=? AND publish_time IS NOT NULL AND substr(publish_time, 1, 10) <= ?
                 ORDER BY publish_time DESC, url DESC
                 LIMIT 5
                 """,
-                (code,),
+                (code, as_of),
             ).fetchall()
         ]
 
@@ -2304,15 +2587,15 @@ def build_prod_brief(
         rel_parts = []
         if hs300:
             rel_parts.append(
-                f"相对沪深300：5日 {_fmt_signed(_excess(r5, hs300['ret_5d']))} / "
-                f"20日 {_fmt_signed(_excess(r20, hs300['ret_20d']))} / "
-                f"60日 {_fmt_signed(_excess(r60, hs300['ret_60d']))}"
+                f"相对沪深300：5日 {_fmt_signed(_aligned_excess(stock_close_by_date, latest_q_date, hs300, 5))} / "
+                f"20日 {_fmt_signed(_aligned_excess(stock_close_by_date, latest_q_date, hs300, 20))} / "
+                f"60日 {_fmt_signed(_aligned_excess(stock_close_by_date, latest_q_date, hs300, 60))}"
             )
         if ind_stats:
             rel_parts.append(
-                f"相对{ind_stats['name']}指数：5日 {_fmt_signed(_excess(r5, ind_stats['ret_5d']))} / "
-                f"20日 {_fmt_signed(_excess(r20, ind_stats['ret_20d']))} / "
-                f"60日 {_fmt_signed(_excess(r60, ind_stats['ret_60d']))}"
+                f"相对{ind_stats['name']}指数：5日 {_fmt_signed(_aligned_excess(stock_close_by_date, latest_q_date, ind_stats, 5))} / "
+                f"20日 {_fmt_signed(_aligned_excess(stock_close_by_date, latest_q_date, ind_stats, 20))} / "
+                f"60日 {_fmt_signed(_aligned_excess(stock_close_by_date, latest_q_date, ind_stats, 60))}"
             )
         if rel_parts:
             md.append(f"- **相对基准超额**：{'；'.join(rel_parts)}")
@@ -2382,11 +2665,15 @@ def build_prod_brief(
             if (fu_ah and fu_ah.get("ah_total_mcap_cny") is not None)
             else ""
         )
+        snap_stale_note = ""
+        if fu_snap and fu_snap.get("is_fresh") is False:
+            snap_stale_note = f"｜（富途快照缓存滞后，数据日 {fu_snap.get('trade_date')}）"
+            stale_warnings.append(f"{code}({basic['name']}): 富途快照滞后（数据日 {fu_snap.get('trade_date')}，期望 {as_of}）")
         md.append(
             f"- **权威估值快照（`{val['trade_date']}`）**："
             f"PE-TTM **{_fmt_num(val['pe_ttm'])}**｜PE-MRQ {_fmt_num(val['pe_mrq'])}｜"
             f"PB-MRQ **{_fmt_num(val['pb_mrq'])}**｜PS-TTM {_fmt_num(val['ps_ttm'])}｜PCF-TTM {_fmt_num(val['pcf_ttm'])}"
-            f"{cap_suffix}{low_float_note}{ah_cap_note}"
+            f"{cap_suffix}{low_float_note}{ah_cap_note}{snap_stale_note}"
         )
 
         if fu_ah:
@@ -2430,13 +2717,17 @@ def build_prod_brief(
             fc_parts = []
             if fu_cf and fu_cf.get("day_1"):
                 d1 = fu_cf["day_1"]
+                cf_stale = ""
+                if fu_cf.get("is_fresh") is False:
+                    cf_stale = f"（缓存滞后，数据日 {d1['trade_date']}）"
+                    stale_warnings.append(f"{code}({basic['name']}): 富途资金流滞后（数据日 {d1['trade_date']}，期望 {as_of}）")
                 deal_pct = (
                     f"（主力成交占比 {d1['main_deal_ratio'] * 100.0:.2f}%）"
                     if d1.get("main_deal_ratio") is not None
                     else ""
                 )
                 fc_parts.append(
-                    f"主力净流入(`{d1['trade_date']}`)：1日 **{_fmt_money(d1.get('main_in_flow'))}**{deal_pct} / "
+                    f"主力净流入(`{d1['trade_date']}`){cf_stale}：1日 **{_fmt_money(d1.get('main_in_flow'))}**{deal_pct} / "
                     f"{fu_cf['days_5']}日 {_fmt_money(fu_cf.get('sum_5d_main_in_flow'))} / "
                     f"{fu_cf['days_20']}日 {_fmt_money(fu_cf.get('sum_20d_main_in_flow'))}"
                 )
@@ -2447,6 +2738,10 @@ def build_prod_brief(
                     f"小单{_fmt_money(d1.get('sml_in_flow'))}"
                 )
             if fu_chip:
+                chip_stale = ""
+                if fu_chip.get("is_fresh") is False:
+                    chip_stale = f"（缓存滞后，数据日 {fu_chip['trade_date']}）"
+                    stale_warnings.append(f"{code}({basic['name']}): 富途筹码分布滞后（数据日 {fu_chip['trade_date']}，期望 {as_of}）")
                 chip_segs = [
                     f"均价 {_fmt_num(fu_chip.get('avg_cost'))}",
                     f"获利盘均价 {_fmt_num(fu_chip.get('low_avg_cost'))}/套牢盘均价 {_fmt_num(fu_chip.get('high_avg_cost'))}",
@@ -2458,7 +2753,7 @@ def build_prod_brief(
                     chip_segs.append(f"90%区间 [{fu_chip['ninety_begin']:.2f}, {fu_chip['ninety_end']:.2f}]")
                 if fu_chip.get("interval_overlap") is not None:
                     chip_segs.append(f"重合度 {fu_chip['interval_overlap']:.2f}%")
-                fc_parts.append(f"筹码分布(`{fu_chip['trade_date']}`)：{' / '.join(chip_segs)}")
+                fc_parts.append(f"筹码分布(`{fu_chip['trade_date']}`){chip_stale}：{' / '.join(chip_segs)}")
             md.append(f"- **资金流与筹码分布（富途原生）**：{'｜'.join(fc_parts)}")
 
         if fu_cons:
@@ -2699,10 +2994,12 @@ def build_prod_brief(
                 "SELECT COUNT(*) FROM fuyao_stock_news WHERE code=? AND substr(publish_time, 1, 10) = ?",
                 (code, as_of),
             ).fetchone()[0]
-            main_1d = (fu_cf.get("day_1") or {}).get("main_in_flow") if fu_cf else None
-            main_5d = fu_cf.get("sum_5d_main_in_flow") if fu_cf else None
-            pr_val = fu_chip.get("profit_ratio") if fu_chip else None
-            pr_delta = fu_chip.get("profit_ratio_delta_pct") if fu_chip else None
+            cf_is_fresh = bool(fu_cf and fu_cf.get("is_fresh"))
+            chip_is_fresh = bool(fu_chip and fu_chip.get("is_fresh"))
+            main_1d = (fu_cf.get("day_1") or {}).get("main_in_flow") if cf_is_fresh else None
+            main_5d = fu_cf.get("sum_5d_main_in_flow") if cf_is_fresh else None
+            pr_val = fu_chip.get("profit_ratio") if chip_is_fresh else None
+            pr_delta = fu_chip.get("profit_ratio_delta_pct") if chip_is_fresh else None
             pct_chg = latest_q["pct_change"]
 
             event_tags: list[str] = []
@@ -2783,9 +3080,14 @@ def build_prod_brief(
             "items": daily_delta_items,
         }
 
-    if gate_report.get("warnings"):
+    all_warnings = list(gate_report.get("warnings") or [])
+    for sw in stale_warnings:
+        if sw not in all_warnings:
+            all_warnings.append(sw)
+
+    if all_warnings:
         md.append("## 四、数据告警与边界提示")
-        for w in gate_report["warnings"]:
+        for w in all_warnings:
             md.append(f"- {w}")
         md.append("")
 
@@ -2819,11 +3121,56 @@ def build_prod_brief(
     return markdown_text, json_payload
 
 
-def _atomic_write_text(path: Path, content: str) -> None:
+def _atomic_write_text(path: Path, content: str) -> bytes:
+    """以固定 LF UTF-8 字节原子写入文件，并返回实际落盘字节以确保 SHA-256 跨平台一致。"""
     path.parent.mkdir(parents=True, exist_ok=True)
+    raw = content.replace("\r\n", "\n").encode("utf-8")
     tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    tmp_path.write_text(content, encoding="utf-8")
+    tmp_path.write_bytes(raw)
     os.replace(tmp_path, path)
+    return raw
+
+
+def record_sync_failure(
+    conn: sqlite3.Connection,
+    *,
+    codes: Sequence[str],
+    status: str,
+    message: str,
+    started_at: str | None = None,
+    duration_ms: int | None = None,
+    expected_trade_date: str | None = None,
+) -> None:
+    """在非门禁异常（限流、鉴权、网络、配置等）时写入 fuyao_sync_run 失败审计记录。"""
+    plain_codes = []
+    for c in codes:
+        try:
+            plain_codes.append(from_thscode(c))
+        except Exception:
+            plain_codes.append(str(c))
+    finished_at = now_local()
+    conn.execute(
+        """
+        INSERT INTO fuyao_sync_run (
+            run_at, started_at, finished_at, duration_ms, expected_trade_date,
+            status, scope_codes_json, gate_passed, gate_report_json, brief_sha256, message
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            finished_at,
+            started_at or finished_at,
+            finished_at,
+            duration_ms,
+            expected_trade_date,
+            status,
+            json.dumps(plain_codes, ensure_ascii=False),
+            0,
+            json.dumps({"passed": False, "errors": [message]}, ensure_ascii=False),
+            None,
+            message[:500],
+        ),
+    )
+    conn.commit()
 
 
 def publish_prod_brief(
@@ -2834,21 +3181,39 @@ def publish_prod_brief(
     *,
     ah_pairs: dict[str, str] | None = None,
     overseas_peers: Sequence[dict] | None = None,
+    expected_trade_date: str | None = None,
+    as_of: str | None = None,
+    use_futu: bool = True,
+    started_at: str | None = None,
+    duration_ms: int | None = None,
 ) -> dict:
-    """执行强校验门禁；仅当全部硬校验通过时原子发布 Markdown + JSON 简报并记录审计日志。"""
+    """执行强校验门禁；仅当全部硬校验通过时原子发布 Markdown + JSON + latest.json 清单并记录审计日志。"""
     plain_codes = list(dict.fromkeys(from_thscode(c) for c in codes))
-    gate = validate_prod_snapshot(conn, plain_codes, benchmarks)
+    gate = validate_prod_snapshot(
+        conn,
+        plain_codes,
+        benchmarks,
+        expected_trade_date=expected_trade_date,
+        as_of=as_of,
+    )
     run_at = now_local()
+    eff_started_at = started_at or run_at
+    eff_expected = gate.get("expected_trade_date")
 
     if not gate["passed"]:
         conn.execute(
             """
             INSERT INTO fuyao_sync_run (
-                run_at, status, scope_codes_json, gate_passed, gate_report_json, brief_sha256, message
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                run_at, started_at, finished_at, duration_ms, expected_trade_date,
+                status, scope_codes_json, gate_passed, gate_report_json, brief_sha256, message
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 run_at,
+                eff_started_at,
+                run_at,
+                duration_ms,
+                eff_expected,
                 "gate_failed",
                 json.dumps(plain_codes, ensure_ascii=False),
                 0,
@@ -2867,24 +3232,36 @@ def publish_prod_brief(
         gate,
         ah_pairs=ah_pairs,
         overseas_peers=overseas_peers,
+        use_futu=use_futu,
     )
-    brief_sha256 = hashlib.sha256(markdown_text.encode("utf-8")).hexdigest()
+    md_bytes = markdown_text.replace("\r\n", "\n").encode("utf-8")
+    brief_sha256 = hashlib.sha256(md_bytes).hexdigest()
     json_payload["brief_sha256"] = brief_sha256
+    json_text = json.dumps(json_payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    json_bytes = json_text.replace("\r\n", "\n").encode("utf-8")
+    json_sha256 = hashlib.sha256(json_bytes).hexdigest()
 
     date_tag = gate["latest_trade_date"].replace("-", "")
     md_path = out_dir / f"stock_analysis_report_{date_tag}.md"
     json_path = out_dir / f"stock_analysis_report_{date_tag}.json"
+    manifest_path = out_dir / "latest.json"
+
     _atomic_write_text(md_path, markdown_text)
-    _atomic_write_text(json_path, json.dumps(json_payload, ensure_ascii=False, indent=2) + "\n")
+    _atomic_write_text(json_path, json_text)
 
     conn.execute(
         """
         INSERT INTO fuyao_sync_run (
-            run_at, status, scope_codes_json, gate_passed, gate_report_json, brief_sha256, message
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            run_at, started_at, finished_at, duration_ms, expected_trade_date,
+            status, scope_codes_json, gate_passed, gate_report_json, brief_sha256, message
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             run_at,
+            eff_started_at,
+            run_at,
+            duration_ms,
+            eff_expected,
             "success",
             json.dumps(plain_codes, ensure_ascii=False),
             1,
@@ -2895,11 +3272,28 @@ def publish_prod_brief(
     )
     conn.commit()
 
+    manifest = {
+        "schema_version": json_payload["schema_version"],
+        "as_of": gate["latest_trade_date"],
+        "generated_at": json_payload["generated_at"],
+        "codes": plain_codes,
+        "md_file": md_path.name,
+        "json_file": json_path.name,
+        "md_sha256": brief_sha256,
+        "json_sha256": json_sha256,
+    }
+    _atomic_write_text(
+        manifest_path,
+        json.dumps(manifest, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+    )
+
     return {
         "status": "success",
         "latest_trade_date": gate["latest_trade_date"],
         "brief_sha256": brief_sha256,
+        "json_sha256": json_sha256,
         "md_path": str(md_path),
         "json_path": str(json_path),
+        "manifest_path": str(manifest_path),
         "warnings": gate["warnings"],
     }

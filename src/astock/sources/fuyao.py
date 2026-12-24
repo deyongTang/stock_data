@@ -330,7 +330,15 @@ class FuyaoClient:
                 )
 
             data = payload.get("data")
-            return data if isinstance(data, dict) else {}
+            if data is None:
+                return {}
+            if not isinstance(data, dict):
+                raise FuyaoApiError(
+                    f"扶摇接口响应 data 结构异常（期望 dict，实际 {type(data).__name__}）",
+                    code=code,
+                    request_id=request_id,
+                )
+            return data
 
     def preflight(self) -> dict:
         """最小连通性与 API Key 校验。"""
