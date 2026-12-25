@@ -231,37 +231,43 @@ def get_gemini_brief(codes: str, as_of: str = "") -> str:
 
 @mcp.tool()
 def get_prod_brief() -> str:
-    """读取最近一次通过生产数据质量门禁原子发布的股票分析报告（优先校验 latest.json 清单与 SHA-256）"""
-    prod_dir = Path(__file__).resolve().parent / "reports" / "prod"
+    """读取最近一次通过生产数据质量门禁原子发布的股票分析报告（严格校验 latest.json 清单及 MD+JSON 双文件 SHA-256）"""
+    prod_dir = (Path(__file__).resolve().parent / "reports" / "prod").resolve()
     manifest_path = prod_dir / "latest.json"
-    if manifest_path.is_file():
-        try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            md_file = manifest.get("md_file")
-            expected_sha = manifest.get("md_sha256")
-            if not md_file or not expected_sha:
-                return "错误：latest.json 清单缺少 md_file 或 md_sha256 字段"
-            target_path = prod_dir / str(md_file)
-            if not target_path.is_file():
-                return f"错误：latest.json 指向的报告文件不存在（{md_file}）"
-            raw_bytes = target_path.read_bytes()
-            actual_sha = hashlib.sha256(raw_bytes).hexdigest()
-            if actual_sha != expected_sha:
-                return f"错误：报告文件摘要校验失败（{md_file}，expected={expected_sha[:12]}, actual={actual_sha[:12]}）"
-            return raw_bytes.decode("utf-8")
-        except (OSError, ValueError, TypeError) as exc:
-            return f"错误：读取 latest.json 清单失败（{exc}）"
+    if not manifest_path.is_file():
+        return "错误：尚未存在已提交发布的 latest.json 清单，拒绝读取未提交报告；请先运行 fuyao_prod_sync.py"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        md_file = manifest.get("md_file")
+        expected_md_sha = manifest.get("md_sha256")
+        json_file = manifest.get("json_file")
+        expected_json_sha = manifest.get("json_sha256")
+        if not md_file or not expected_md_sha or not json_file or not expected_json_sha:
+            return "错误：latest.json 清单缺少 md_file/md_sha256/json_file/json_sha256 必填字段"
 
-    reports = sorted(prod_dir.glob("stock_analysis_report_*.md"), key=lambda p: p.name, reverse=True)
-    if reports:
-        return reports[0].read_text(encoding="utf-8")
-    legacy_dated = sorted(prod_dir.glob("gemini_brief_*.md"), key=lambda p: p.name, reverse=True)
-    if legacy_dated:
-        return legacy_dated[0].read_text(encoding="utf-8")
-    legacy_path = prod_dir / "gemini_brief.md"
-    if legacy_path.is_file():
-        return legacy_path.read_text(encoding="utf-8")
-    return "尚未生成生产级股票分析报告（stock_analysis_report_YYYYMMDD.md），请先运行 python3 fuyao_prod_sync.py"
+        md_path = (prod_dir / str(md_file)).resolve()
+        json_path = (prod_dir / str(json_file)).resolve()
+        if not md_path.is_relative_to(prod_dir) or not json_path.is_relative_to(prod_dir):
+            return "错误：latest.json 清单路径越界，已拒绝读取"
+
+        if not md_path.is_file():
+            return f"错误：latest.json 指向的报告文件不存在（{md_file}）"
+        if not json_path.is_file():
+            return f"错误：latest.json 指向的 JSON 文件不存在（{json_file}）"
+
+        md_bytes = md_path.read_bytes()
+        actual_md_sha = hashlib.sha256(md_bytes).hexdigest()
+        if actual_md_sha != expected_md_sha:
+            return f"错误：报告文件摘要校验失败（{md_file}，expected={expected_md_sha[:12]}, actual={actual_md_sha[:12]}）"
+
+        json_bytes = json_path.read_bytes()
+        actual_json_sha = hashlib.sha256(json_bytes).hexdigest()
+        if actual_json_sha != expected_json_sha:
+            return f"错误：JSON 文件摘要校验失败（{json_file}，expected={expected_json_sha[:12]}, actual={actual_json_sha[:12]}）"
+
+        return md_bytes.decode("utf-8")
+    except (OSError, ValueError, TypeError) as exc:
+        return f"错误：读取 latest.json 清单失败（{exc}）"
 
 
 @mcp.tool()

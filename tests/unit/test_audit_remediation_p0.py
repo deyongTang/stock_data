@@ -406,10 +406,21 @@ class TestAuditRemediationP0(unittest.TestCase):
                 self.assertFalse(g_empty["passed"])
                 self.assertTrue(any("benchmarks" in e for e in g_empty["errors"]))
 
-                # Missing disclosure_date emits warning
+                # Seed a valid disclosed period alongside the NULL disclosure_date row (R4 isolates unknown row)
+                conn.execute(
+                    """
+                    INSERT INTO fuyao_financial_statement (
+                        code, report_date, fiscal_year, fiscal_period, disclosure_date,
+                        operating_income, net_profit, parent_net_profit, act_cash_flow_net, capex_cash, basic_eps, fetched_at
+                    ) VALUES ('601225', '2026-03-31', 2026, '2026-1', '2026-04-28', 4e10, 8e9, 6e9, 8e9, 1e9, 0.6, '2026-12-18 19:00:00')
+                    """
+                )
+                # Unknown disclosure_date row is isolated and emits warning
                 g_warn = fp.validate_prod_snapshot(conn, ["601225"], [("000300.SH", "沪深300")])
                 self.assertTrue(g_warn["passed"])
-                self.assertTrue(any("disclosure_date" in w or "披露日期" in w for w in g_warn["warnings"]))
+                self.assertTrue(any("未知披露日" in w or "disclosure_date" in w for w in g_warn["warnings"]))
+                conn.execute("UPDATE fuyao_financial_statement SET disclosure_date='2026-08-20' WHERE code='601225' AND report_date='2026-06-30'")
+                conn.execute("DELETE FROM fuyao_financial_statement WHERE code='601225' AND report_date='2026-03-31'")
 
                 # Invalid benchmark close = -1
                 conn.execute("UPDATE fuyao_index_quote SET close=-1.0 WHERE trade_date='2026-12-18'")
@@ -496,11 +507,11 @@ class TestAuditRemediationP0(unittest.TestCase):
                 self.assertEqual(manifest["md_sha256"], hashlib.sha256(md_bytes).hexdigest())
                 self.assertEqual(manifest["json_sha256"], hashlib.sha256(js_bytes).hexdigest())
 
-                # mcp_server.get_prod_brief verifies manifest SHA-256
+                # mcp_server.get_prod_brief verifies manifest SHA-256 against immutable release file
                 with mock.patch.object(mcp_server, "__file__", str(tmp_path / "mcp_server.py")):
                     ok_text = mcp_server.get_prod_brief()
                     self.assertIn("陕西煤业", ok_text)
-                    Path(pub["md_path"]).write_text(ok_text + "\nTAMPERED", encoding="utf-8")
+                    Path(pub["release_md_path"]).write_text(ok_text + "\nTAMPERED", encoding="utf-8")
                     err_text = mcp_server.get_prod_brief()
                     self.assertIn("摘要校验失败", err_text)
 

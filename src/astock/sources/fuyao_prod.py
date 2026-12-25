@@ -16,6 +16,7 @@ import math
 import os
 import re
 import sqlite3
+import uuid
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Sequence
@@ -72,6 +73,25 @@ def default_prod_db_path() -> Path:
     return Path(__file__).resolve().parents[3] / "var" / "fuyao_prod.db"
 
 
+def _parse_calendar_dates(data: dict) -> list[str]:
+    """严格校验交易日历响应并返回 YYYYMMDD 字符串列表；遇非法项直接抛 FuyaoApiError。"""
+    if not isinstance(data, dict) or not isinstance(data.get("item"), list):
+        raise FuyaoApiError("交易日历接口返回缺少合法 item 列表")
+    parsed: list[str] = []
+    for item in data["item"]:
+        if not isinstance(item, dict):
+            raise FuyaoApiError("交易日历返回包含非法日期项")
+        raw_d = item.get("date")
+        if raw_d is None:
+            raise FuyaoApiError("交易日历返回包含非法日期项")
+        s_d = str(raw_d).strip()
+        if len(s_d) != 8 or not s_d.isdigit():
+            raise FuyaoApiError(f"交易日历返回包含非法日期项：{raw_d!r}")
+        _normalize_date(s_d)
+        parsed.append(s_d)
+    return parsed
+
+
 def is_a_share_trading_day(client: FuyaoClient, target_date: str | date) -> bool:
     """查询扶摇官方交易日历接口，判断目标日期是否为 A 股交易日（结构异常时 fail-closed 抛错）。"""
     norm_d = target_date if isinstance(target_date, date) else _normalize_date(target_date)
@@ -80,13 +100,7 @@ def is_a_share_trading_day(client: FuyaoClient, target_date: str | date) -> bool
         "/api/a-share/calendar/trading-days",
         params={"start_date": ymd, "end_date": ymd},
     )
-    if not isinstance(data, dict) or not isinstance(data.get("item"), list):
-        raise FuyaoApiError("交易日历接口返回缺少合法 item 列表")
-    dates = {
-        str(item.get("date")).strip()
-        for item in data["item"]
-        if isinstance(item, dict) and item.get("date") is not None
-    }
+    dates = set(_parse_calendar_dates(data))
     return ymd in dates
 
 
@@ -99,13 +113,7 @@ def latest_a_share_trading_day(client: FuyaoClient, target_date: str | date) -> 
         "/api/a-share/calendar/trading-days",
         params={"start_date": start_ymd, "end_date": end_ymd},
     )
-    if not isinstance(data, dict) or not isinstance(data.get("item"), list):
-        raise FuyaoApiError("交易日历接口返回缺少合法 item 列表")
-    valid_dates = [
-        _normalize_date(str(item["date"]).strip()).isoformat()
-        for item in data["item"]
-        if isinstance(item, dict) and item.get("date") is not None and str(item["date"]).strip()
-    ]
+    valid_dates = [_normalize_date(s_d).isoformat() for s_d in _parse_calendar_dates(data)]
     if not valid_dates:
         raise FuyaoApiError(f"交易日历区间 {start_ymd}–{end_ymd} 未返回任何有效交易日")
     return max(valid_dates)
@@ -126,6 +134,7 @@ def _ensure_stock_news_composite_pk(conn: sqlite3.Connection) -> None:
     pk_cols = {r[1] for r in cols if int(r[5] or 0) > 0}
     if pk_cols != {"url"}:
         return
+    before_cnt = conn.execute("SELECT COUNT(*) FROM fuyao_stock_news").fetchone()[0]
     with conn:
         conn.execute("DROP TABLE IF EXISTS fuyao_stock_news_v2")
         conn.execute(
@@ -145,13 +154,24 @@ def _ensure_stock_news_composite_pk(conn: sqlite3.Connection) -> None:
         )
         conn.execute(
             """
-            INSERT OR IGNORE INTO fuyao_stock_news_v2 (
+            INSERT INTO fuyao_stock_news_v2 (
                 url, code, title, summary, publish_time, source, fetched_at
             )
-            SELECT url, code, title, summary, publish_time, source, fetched_at
+            SELECT
+                CASE
+                    WHEN url IS NULL OR trim(url) = ''
+                        THEN 'fuyao://migrated-null-url/' || code || '/' || rowid
+                    ELSE url
+                END,
+                code, title, summary, publish_time, source, fetched_at
             FROM fuyao_stock_news
             """
         )
+        after_cnt = conn.execute("SELECT COUNT(*) FROM fuyao_stock_news_v2").fetchone()[0]
+        if after_cnt != before_cnt:
+            raise RuntimeError(
+                f"fuyao_stock_news 主键迁移校验失败：迁移前 {before_cnt} 行，迁移后 {after_cnt} 行"
+            )
         conn.execute("DROP TABLE fuyao_stock_news")
         conn.execute("ALTER TABLE fuyao_stock_news_v2 RENAME TO fuyao_stock_news")
         conn.execute(
@@ -735,8 +755,17 @@ def sync_prod_daily_quotes(
             code = from_thscode(ths)
             bars = returned.get(ths) or []
             sorted_bars = sorted(bars, key=lambda b: b.get("date_ms") or 0)
-            rows = []
-            prev_close: float | None = None
+            # 合并库内既有收盘价与本次返回收盘价，避免当批漏返回中间交易日时把两日涨幅算作单日涨幅
+            existing_closes = {
+                r["trade_date"]: r["close"]
+                for r in conn.execute(
+                    "SELECT trade_date, close FROM fuyao_daily_quote WHERE code=?",
+                    (code,),
+                ).fetchall()
+                if r["close"] is not None
+            }
+            merged_closes = dict(existing_closes)
+            parsed_bars = []
             for bar in sorted_bars:
                 d_ms = bar.get("date_ms")
                 if d_ms is None:
@@ -749,7 +778,18 @@ def sync_prod_daily_quotes(
                 vol_shares = _to_float_or_none(bar.get("volume"))
                 vol_lots = round(vol_shares / 100.0, 2) if vol_shares is not None else None
                 amt_yuan = _to_float_or_none(bar.get("turnover"))
+                if close_p is not None:
+                    merged_closes[t_date] = close_p
+                parsed_bars.append((t_date, open_p, close_p, high_p, low_p, vol_shares, vol_lots, amt_yuan))
 
+            all_dates_sorted = sorted(merged_closes.keys())
+            prev_close_by_date: dict[str, float | None] = {}
+            for i_d, d_key in enumerate(all_dates_sorted):
+                prev_close_by_date[d_key] = merged_closes[all_dates_sorted[i_d - 1]] if i_d > 0 else None
+
+            rows = []
+            for t_date, open_p, close_p, high_p, low_p, vol_shares, vol_lots, amt_yuan in parsed_bars:
+                prev_close = prev_close_by_date.get(t_date)
                 if prev_close is not None and prev_close > 0 and close_p is not None:
                     change = round(close_p - prev_close, 4)
                     pct_change = round((close_p - prev_close) / prev_close * 100.0, 2)
@@ -767,8 +807,6 @@ def sync_prod_daily_quotes(
                         vol_shares, vol_lots, amt_yuan, change, pct_change, amplitude,
                         "forward", now,
                     ))
-                if close_p is not None:
-                    prev_close = close_p
 
             if rows:
                 conn.executemany(
@@ -813,7 +851,7 @@ def sync_prod_index_quotes(
             unique[cleaned] = str(name).strip() or cleaned
 
     if not unique:
-        return {"rows": 0, "indices": 0}
+        return {"rows": 0, "indices": 0, "skipped": [], "per_index_max_date": {}}
 
     start_d = _normalize_date(start_date)
     end_d = _normalize_date(end_date)
@@ -827,6 +865,7 @@ def sync_prod_index_quotes(
     total_rows = 0
     synced_indices = 0
     skipped: list[str] = []
+    per_index_max_date: dict[str, str] = {}
 
     for batch in chunked(list(unique.keys()), 10):
         try:
@@ -898,8 +937,14 @@ def sync_prod_index_quotes(
                 )
                 total_rows += len(rows)
                 synced_indices += 1
+                per_index_max_date[ths] = max(r[2] for r in rows)
 
-    return {"rows": total_rows, "indices": synced_indices, "skipped": skipped}
+    return {
+        "rows": total_rows,
+        "indices": synced_indices,
+        "skipped": skipped,
+        "per_index_max_date": per_index_max_date,
+    }
 
 
 def sync_prod_valuations(
@@ -913,6 +958,7 @@ def sync_prod_valuations(
     written = 0
     auction_date_mismatch = 0
     synced_dates: set[str] = set()
+    per_code_dates: dict[str, str] = {}
 
     for batch in chunked(thscodes, 100):
         v_data = client.get("/api/a-share/valuations/snapshot", params={"thscodes": ",".join(batch)})
@@ -941,15 +987,16 @@ def sync_prod_valuations(
         price_map: dict[str, dict] = {}
         if p_items:
             raw_p_ts = p_data.get("timestamp")
-            if raw_p_ts is not None:
-                try:
-                    p_date = ms_to_date(int(raw_p_ts))
-                except (TypeError, ValueError) as exc:
-                    raise FuyaoApiError(f"价格快照 timestamp 非法：{raw_p_ts!r}") from exc
-                if p_date != v_date:
-                    raise FuyaoApiError(
-                        f"估值快照日期({v_date})与价格快照日期({p_date})不一致，拒绝混写"
-                    )
+            if raw_p_ts is None:
+                raise FuyaoApiError("价格快照返回非空 item 但缺少有效 timestamp")
+            try:
+                p_date = ms_to_date(int(raw_p_ts))
+            except (TypeError, ValueError) as exc:
+                raise FuyaoApiError(f"价格快照 timestamp 非法：{raw_p_ts!r}") from exc
+            if p_date != v_date:
+                raise FuyaoApiError(
+                    f"估值快照日期({v_date})与价格快照日期({p_date})不一致，拒绝混写"
+                )
             price_map = {str(item["thscode"]).upper(): item for item in p_items}
 
         auction_map: dict[str, dict] = {}
@@ -964,16 +1011,18 @@ def sync_prod_valuations(
             ]
             if a_items:
                 raw_a_ts = a_data.get("timestamp")
-                a_date = None
-                if raw_a_ts is not None:
+                if raw_a_ts is None:
+                    auction_date_mismatch += 1
+                else:
                     try:
                         a_date = ms_to_date(int(raw_a_ts))
                     except (TypeError, ValueError):
-                        a_date = None
-                if a_date is not None and a_date != v_date:
-                    auction_date_mismatch += 1
-                else:
-                    auction_map = {str(item["thscode"]).upper(): item for item in a_items}
+                        auction_date_mismatch += 1
+                    else:
+                        if a_date != v_date:
+                            auction_date_mismatch += 1
+                        else:
+                            auction_map = {str(item["thscode"]).upper(): item for item in a_items}
         except FuyaoApiError as exc:
             if exc.code not in (3001, 3002, 3004):
                 raise
@@ -993,13 +1042,13 @@ def sync_prod_valuations(
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(code, trade_date) DO UPDATE SET
                     quote_time=excluded.quote_time,
-                    close=COALESCE(excluded.close, fuyao_valuation_snapshot.close),
+                    close=excluded.close,
                     pe_ttm=excluded.pe_ttm,
                     pe_mrq=excluded.pe_mrq,
                     pb_mrq=excluded.pb_mrq,
                     ps_ttm=excluded.ps_ttm,
                     pcf_ttm=excluded.pcf_ttm,
-                    float_market_cap=COALESCE(excluded.float_market_cap, fuyao_valuation_snapshot.float_market_cap),
+                    float_market_cap=excluded.float_market_cap,
                     fetched_at=excluded.fetched_at
                 """,
                 (
@@ -1018,12 +1067,14 @@ def sync_prod_valuations(
             )
             written += 1
             synced_dates.add(v_date)
+            per_code_dates[code] = v_date
 
     trade_date_out = max(synced_dates) if synced_dates else None
     return {
         "rows": written,
         "trade_date": trade_date_out,
         "auction_date_mismatch": auction_date_mismatch,
+        "per_code_dates": per_code_dates,
     }
 
 
@@ -1085,8 +1136,10 @@ def sync_prod_financials(
         if stmt.get("fiscal_period") and rec["fiscal_period"] is None:
             rec["fiscal_period"] = str(stmt["fiscal_period"])
         r_ms = stmt.get("report_date_ms")
-        if r_ms is not None and int(r_ms) >= int(period_end_ms) and rec["disclosure_date"] is None:
-            rec["disclosure_date"] = ms_to_date(int(r_ms))
+        if r_ms is not None and int(r_ms) >= int(period_end_ms):
+            d_iso = ms_to_date(int(r_ms))
+            if rec["disclosure_date"] is None or d_iso > rec["disclosure_date"]:
+                rec["disclosure_date"] = d_iso
 
     for batch in chunked(thscodes, 10):
         params = {"thscodes": ",".join(batch), "period": "quarterly", "limit": req_limit}
@@ -1204,7 +1257,12 @@ def sync_prod_financials(
                 ?, ?, ?, ?
             )
             ON CONFLICT(code, report_date) DO UPDATE SET
-                disclosure_date=COALESCE(excluded.disclosure_date, fuyao_financial_statement.disclosure_date),
+                disclosure_date=CASE
+                    WHEN excluded.disclosure_date IS NULL THEN fuyao_financial_statement.disclosure_date
+                    WHEN fuyao_financial_statement.disclosure_date IS NULL THEN excluded.disclosure_date
+                    WHEN excluded.disclosure_date > fuyao_financial_statement.disclosure_date THEN excluded.disclosure_date
+                    ELSE fuyao_financial_statement.disclosure_date
+                END,
                 fiscal_year=COALESCE(excluded.fiscal_year, fuyao_financial_statement.fiscal_year),
                 fiscal_period=COALESCE(excluded.fiscal_period, fuyao_financial_statement.fiscal_period),
                 operating_income=COALESCE(excluded.operating_income, fuyao_financial_statement.operating_income),
@@ -1447,9 +1505,14 @@ def validate_prod_snapshot(
         per_stock[code] = info
 
     latest_trade_date = max(stock_latest_dates.values()) if stock_latest_dates else None
-    eff_as_of = cutoff or latest_trade_date
+    if cutoff and latest_trade_date and latest_trade_date != cutoff:
+        errors.append(
+            f"监控池最新行情日期({latest_trade_date})与指定截止日({cutoff})不一致，拒绝跨日混用截面"
+        )
+    # 唯一生效截止日：门禁与正文严格统一使用 latest_trade_date（若有）
+    eff_as_of = latest_trade_date or cutoff
 
-    # 基于 eff_as_of 硬过滤校验财报与公告（严防未来信息前视泄漏）
+    # 基于 eff_as_of 硬过滤校验财报与公告（严防未来信息与未知披露日前视泄漏）
     for code in plain_codes:
         info = per_stock.get(code)
         if not info or info.get("status") == "missing_basic":
@@ -1457,11 +1520,22 @@ def validate_prod_snapshot(
         name = info.get("name", code)
 
         if eff_as_of:
+            null_disc_cnt = conn.execute(
+                """
+                SELECT COUNT(*) FROM fuyao_financial_statement
+                WHERE code=? AND report_date <= ? AND disclosure_date IS NULL
+                """,
+                (code, eff_as_of),
+            ).fetchone()[0]
+            if null_disc_cnt:
+                warnings.append(
+                    f"{code}({name}): 存在 {null_disc_cnt} 期未知披露日(disclosure_date IS NULL)财报，已按无前视原则隔离"
+                )
             fin_rows = conn.execute(
                 """
                 SELECT report_date, disclosure_date, operating_income, parent_net_profit, act_cash_flow_net, assets_total
                 FROM fuyao_financial_statement
-                WHERE code=? AND report_date <= ? AND (disclosure_date IS NULL OR disclosure_date <= ?)
+                WHERE code=? AND report_date <= ? AND disclosure_date IS NOT NULL AND disclosure_date <= ?
                 ORDER BY report_date DESC
                 """,
                 (code, eff_as_of, eff_as_of),
@@ -1469,7 +1543,7 @@ def validate_prod_snapshot(
         else:
             fin_rows = conn.execute(
                 "SELECT report_date, disclosure_date, operating_income, parent_net_profit, act_cash_flow_net, assets_total "
-                "FROM fuyao_financial_statement WHERE code=? ORDER BY report_date DESC",
+                "FROM fuyao_financial_statement WHERE code=? AND disclosure_date IS NOT NULL ORDER BY report_date DESC",
                 (code,),
             ).fetchall()
 
@@ -1478,6 +1552,7 @@ def validate_prod_snapshot(
         else:
             info["financial_periods"] = len(fin_rows)
             info["latest_report_date"] = fin_rows[0]["report_date"]
+            last_idx = len(fin_rows) - 1
             for idx, fr in enumerate(fin_rows):
                 if fr["disclosure_date"] is None:
                     warnings.append(f"{code}({name}): 财报期 {fr['report_date']} 缺少披露日（disclosure_date）")
@@ -1488,9 +1563,7 @@ def validate_prod_snapshot(
                 vals_core = (fr["operating_income"], fr["parent_net_profit"], fr["act_cash_flow_net"])
                 assets_total = fr["assets_total"]
                 if all(v is None for v in vals_core):
-                    if idx == 0:
-                        errors.append(f"{code}({name}): 财报期 {fr['report_date']} 核心财务字段全为空")
-                    elif assets_total is None:
+                    if idx == 0 or idx < last_idx or not _is_finite_pos(assets_total):
                         errors.append(f"{code}({name}): 财报期 {fr['report_date']} 核心财务字段全为空")
                     else:
                         warnings.append(
@@ -1571,23 +1644,37 @@ def validate_prod_snapshot(
                 if snap["pe_ttm"] is None or snap["pb_mrq"] is None:
                     warnings.append(f"{code}: 估值快照部分指标为上游空值（已原样保留）")
 
-        # 必选宽基基准校验（沪深300/科创50等）
+        # 必选宽基基准校验（沪深300/科创50等，含最近 260 日历史收盘与完整 OHLC 检查）
         for b_code, b_name in benchmarks:
             b_ths = b_code.strip().upper()
-            row = conn.execute(
-                "SELECT trade_date, open, close, high, low FROM fuyao_index_quote WHERE thscode=? AND trade_date=?",
+            hist_rows = conn.execute(
+                """
+                SELECT trade_date, open, close, high, low
+                FROM fuyao_index_quote
+                WHERE thscode=? AND trade_date <= ?
+                ORDER BY trade_date DESC
+                LIMIT 260
+                """,
                 (b_ths, latest_trade_date),
-            ).fetchone()
-            if row is None:
+            ).fetchall()
+            latest_row = hist_rows[0] if (hist_rows and hist_rows[0]["trade_date"] == latest_trade_date) else None
+            if latest_row is None:
                 errors.append(f"基准指数 {b_name}({b_ths}) 缺少 {latest_trade_date} 日线行情")
             else:
-                bc, bo, bh, bl = row["close"], row["open"], row["high"], row["low"]
+                bc, bo, bh, bl = latest_row["close"], latest_row["open"], latest_row["high"], latest_row["low"]
                 if not _is_finite_pos(bc):
                     errors.append(f"基准指数 {b_name}({b_ths}) 在 {latest_trade_date} 收盘价异常（{bc!r}）")
                 elif any(x is not None and not _is_finite_pos(x) for x in (bo, bh, bl)):
                     errors.append(f"基准指数 {b_name}({b_ths}) 在 {latest_trade_date} 存在非正/非有限 OHLC 值")
-                elif bh is not None and bl is not None and (bl > bh or bl > bc or bc > bh):
+                elif bh is not None and bl is not None and (
+                    bl > bh or bl > bc or bc > bh or (bo is not None and (bo < bl or bo > bh))
+                ):
                     errors.append(f"基准指数 {b_name}({b_ths}) 在 {latest_trade_date} 存在异常 OHLC 关系")
+            for hr in hist_rows[1:]:
+                if not _is_finite_pos(hr["close"]):
+                    errors.append(
+                        f"基准指数 {b_name}({b_ths}) 历史行情 {hr['trade_date']} 收盘价异常（{hr['close']!r}）"
+                    )
 
         # 同花顺行业指数为 best-effort（缺失记 warning，不阻断宽基）
         for code, info in per_stock.items():
@@ -1661,26 +1748,37 @@ def _index_returns(conn: sqlite3.Connection, thscode: str, as_of: str) -> dict |
     if not rows:
         return None
     rows = list(reversed(rows))
-    valid_rows = [(r["trade_date"], r["close"]) for r in rows if r["close"] is not None]
-    closes = [c for _, c in valid_rows]
-    close_by_date = {d: c for d, c in valid_rows}
+    # 严禁过滤掉 close 非法行后再按下标滑窗取 lag，保持完整交易日序列对齐
+    close_by_date = {r["trade_date"]: r["close"] for r in rows if _is_finite_pos(r["close"])}
     latest = rows[-1]
+    latest_close = latest["close"] if _is_finite_pos(latest["close"]) else None
+    ret_vals: dict[str, float | None] = {}
     ret_dates: dict[str, tuple[str, str]] = {}
     for lag in (5, 20, 60, 120, 250):
-        if len(valid_rows) > lag:
-            ret_dates[str(lag)] = (valid_rows[-(lag + 1)][0], valid_rows[-1][0])
+        k = str(lag)
+        if len(rows) > lag:
+            base_r = rows[-(lag + 1)]
+            end_r = rows[-1]
+            if _is_finite_pos(base_r["close"]) and _is_finite_pos(end_r["close"]):
+                ret_vals[k] = (end_r["close"] / base_r["close"] - 1.0) * 100.0
+                ret_dates[k] = (base_r["trade_date"], end_r["trade_date"])
+            else:
+                ret_vals[k] = None
+        else:
+            ret_vals[k] = None
     return {
         "thscode": thscode,
         "name": latest["index_name"],
         "trade_date": latest["trade_date"],
-        "close": latest["close"],
+        "close": latest_close,
         "pct_1d": latest["pct_change"],
-        "ret_5d": _calc_return(closes, 5),
-        "ret_20d": _calc_return(closes, 20),
-        "ret_60d": _calc_return(closes, 60),
-        "ret_120d": _calc_return(closes, 120),
-        "ret_250d": _calc_return(closes, 250),
+        "ret_5d": ret_vals["5"],
+        "ret_20d": ret_vals["20"],
+        "ret_60d": ret_vals["60"],
+        "ret_120d": ret_vals["120"],
+        "ret_250d": ret_vals["250"],
         "ret_dates": ret_dates,
+        "dates": [r["trade_date"] for r in rows],
         "close_by_date": close_by_date,
     }
 
@@ -1749,10 +1847,15 @@ def _compute_portfolio_risk(
     plain_codes: Sequence[str],
     code_names: dict[str, str],
     as_of: str,
+    *,
+    ref_dates: Sequence[str] | None = None,
 ) -> dict:
     """计算监控池日收益率波动率（20/60日，ddof=1）与两两皮尔逊相关系数矩阵。"""
     returns_by_code: dict[str, dict[str, float]] = {}
     volatility: dict[str, dict[str, float | None]] = {}
+    prev_td_map: dict[str, str] | None = None
+    if ref_dates and len(ref_dates) >= 2:
+        prev_td_map = {ref_dates[i]: ref_dates[i - 1] for i in range(1, len(ref_dates))}
 
     for code in plain_codes:
         rows = conn.execute(
@@ -1766,14 +1869,24 @@ def _compute_portfolio_risk(
             (code, as_of),
         ).fetchall()
         rows = list(reversed(rows))
+        close_map = {r["trade_date"]: r["close"] for r in rows if _is_finite_pos(r["close"])}
         ret_map: dict[str, float] = {}
-        prev_close: float | None = None
-        for r in rows:
-            c = r["close"]
-            if prev_close is not None and prev_close > 0 and c is not None:
-                ret_map[r["trade_date"]] = (c - prev_close) / prev_close
-            if c is not None:
-                prev_close = c
+        if prev_td_map is not None:
+            for r in rows:
+                d = r["trade_date"]
+                c = close_map.get(d)
+                prev_d = prev_td_map.get(d)
+                prev_c = close_map.get(prev_d) if prev_d else None
+                if c is not None and prev_c is not None and prev_c > 0:
+                    ret_map[d] = (c - prev_c) / prev_c
+        else:
+            prev_close: float | None = None
+            for r in rows:
+                c = r["close"]
+                if prev_close is not None and prev_close > 0 and c is not None:
+                    ret_map[r["trade_date"]] = (c - prev_close) / prev_close
+                if c is not None:
+                    prev_close = c
         returns_by_code[code] = ret_map
         ret_vals = [ret_map[d] for d in sorted(ret_map.keys())]
         n_ret = len(ret_vals)
@@ -1959,6 +2072,39 @@ def build_prod_brief(
         if qrow and qrow["close"] is not None:
             a_prices_map[code] = float(qrow["close"])
 
+    bench_stats: dict[str, dict] = {}
+    for b_code, _ in benchmarks:
+        b_ths = b_code.strip().upper()
+        stats = _index_returns(conn, b_ths, as_of)
+        if stats:
+            bench_stats[b_ths] = stats
+
+    hs300 = bench_stats.get("000300.SH")
+    ref_dates: list[str] = []
+    for b_st in bench_stats.values():
+        b_dates = b_st.get("dates") or []
+        if b_dates and b_dates[-1] == as_of and len(b_dates) > len(ref_dates):
+            ref_dates = list(b_dates)
+    expected_prev_td: str | None = ref_dates[-2] if (len(ref_dates) >= 2 and ref_dates[-1] == as_of) else None
+
+    expected_prev_dates: dict[str, str] = {}
+    trading_dates_by_code: dict[str, list[str]] = {}
+    for code in plain_codes:
+        if expected_prev_td:
+            expected_prev_dates[code] = expected_prev_td
+        if ref_dates and len(ref_dates) >= 20:
+            trading_dates_by_code[code] = ref_dates[-20:]
+        else:
+            q_ds = [
+                r["trade_date"]
+                for r in conn.execute(
+                    "SELECT trade_date FROM fuyao_daily_quote WHERE code=? AND trade_date <= ? ORDER BY trade_date DESC LIMIT 20",
+                    (code, as_of),
+                ).fetchall()
+            ]
+            if q_ds:
+                trading_dates_by_code[code] = list(reversed(q_ds))
+
     if use_futu:
         futu_ctx = load_futu_context(
             conn,
@@ -1967,6 +2113,8 @@ def build_prod_brief(
             ah_pairs=ah_pairs,
             overseas_peers=overseas_peers,
             a_prices=a_prices_map,
+            expected_prev_dates=expected_prev_dates,
+            trading_dates_by_code=trading_dates_by_code,
         )
     else:
         futu_ctx = {
@@ -1977,16 +2125,7 @@ def build_prod_brief(
     is_v3 = bool(futu_ctx.get("has_data"))
     stale_warnings: list[str] = []
 
-    portfolio_risk = _compute_portfolio_risk(conn, plain_codes, code_names, as_of)
-
-    bench_stats: dict[str, dict] = {}
-    for b_code, _ in benchmarks:
-        b_ths = b_code.strip().upper()
-        stats = _index_returns(conn, b_ths, as_of)
-        if stats:
-            bench_stats[b_ths] = stats
-
-    hs300 = bench_stats.get("000300.SH")
+    portfolio_risk = _compute_portfolio_risk(conn, plain_codes, code_names, as_of, ref_dates=ref_dates)
 
     sent_row = conn.execute(
         """
@@ -2109,20 +2248,27 @@ def build_prod_brief(
             md.append("### 跨市场海外映射与汇率快照（富途原生）")
             md.append("注：美股与汇率在晚间同步时可能处于盘中/连续报价，数据为拉取时点快照。")
             if fx_info:
-                fx_parts = [
-                    f"`{v['symbol']}` **{v['last_price']:.5f}**（`{v['trade_date']}`）"
-                    for k, v in fx_info.items()
-                    if v.get("last_price") is not None
-                ]
+                fx_parts = []
+                for k, v in fx_info.items():
+                    if v.get("last_price") is None:
+                        continue
+                    stale_tag = "(滞后)" if v.get("is_fresh") is False else ""
+                    if v.get("is_fresh") is False:
+                        stale_warnings.append(f"汇率 {v['symbol']} 滞后（数据日 {v['trade_date']}，期望 {as_of}）")
+                    fx_parts.append(f"`{v['symbol']}` **{v['last_price']:.5f}**（`{v['trade_date']}`{stale_tag}）")
                 if fx_parts:
                     md.append(f"- **参考汇率**：{'｜'.join(fx_parts)}")
             if peers:
                 md.append("")
                 md.append(
-                    "| 标的 | 代码 | 映射角色 | 最新价 | 当日涨跌 | 5日涨跌 | 20日涨跌 | 60日涨跌 | PE-TTM | 分析师均值目标价(空间) | 覆盖人数 |"
+                    "| 标的 | 代码 | 映射角色 | 报价日期 | 最新价 | 当日涨跌 | 5日涨跌 | 20日涨跌 | 60日涨跌 | PE-TTM | 分析师均值目标价(空间) | 覆盖人数 |"
                 )
-                md.append("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+                md.append("|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|")
                 for p in peers:
+                    p_date_str = str(p.get("trade_date") or "—")
+                    if p.get("is_fresh") is False:
+                        p_date_str = f"{p_date_str}(滞后)"
+                        stale_warnings.append(f"海外同行 {p['name']}({p['symbol']}) 报价滞后（数据日 {p.get('trade_date')}，期望 {as_of}）")
                     cons = p.get("consensus") or {}
                     if cons.get("average_target") is not None:
                         tp_str = f"{cons['average_target']:.2f} ({_fmt_signed(cons.get('upside_pct'))})"
@@ -2134,7 +2280,7 @@ def build_prod_brief(
                         else (str(cons["total"]) if cons.get("total") is not None else "—")
                     )
                     md.append(
-                        f"| {p['name']} | `{p['symbol']}` | {p.get('role') or '—'} | "
+                        f"| {p['name']} | `{p['symbol']}` | {p.get('role') or '—'} | {p_date_str} | "
                         f"{_fmt_num(p.get('last_price'))} | {_fmt_signed(p.get('pct_1d'))} | "
                         f"{_fmt_signed(p.get('pct_5d'))} | {_fmt_signed(p.get('pct_20d'))} | "
                         f"{_fmt_signed(p.get('pct_60d'))} | {_fmt_num(p.get('pe_ttm_ratio'))} | "
@@ -2207,11 +2353,38 @@ def build_prod_brief(
             (code, as_of),
         ).fetchall()
         quotes = list(reversed(quotes))
-        latest_q = quotes[-1]
+        latest_q = dict(quotes[-1])
         latest_q_date = latest_q["trade_date"]
         latest_close = latest_q["close"]
         closes = [q["close"] for q in quotes if q["close"] is not None]
         stock_close_by_date = {q["trade_date"]: q["close"] for q in quotes if q["close"] is not None}
+        quote_by_date = {q["trade_date"]: q for q in quotes}
+
+        # 严格对齐真实上一交易日重算日涨幅/振幅/成交额变动（绝不把缺日后的两日涨幅冒充单日涨幅）
+        prev_q_aligned = None
+        if expected_prev_td is not None:
+            prev_q_aligned = quote_by_date.get(expected_prev_td)
+            if prev_q_aligned and _is_finite_pos(prev_q_aligned["close"]) and _is_finite_pos(latest_close):
+                pc = prev_q_aligned["close"]
+                latest_q["pct_change"] = round((latest_close - pc) / pc * 100.0, 2)
+                latest_q["amplitude"] = (
+                    round((latest_q["high"] - latest_q["low"]) / pc * 100.0, 2)
+                    if (latest_q["high"] is not None and latest_q["low"] is not None)
+                    else None
+                )
+            else:
+                latest_q["pct_change"] = None
+                latest_q["amplitude"] = None
+        elif len(quotes) >= 2:
+            prev_q_aligned = quotes[-2]
+            pc = prev_q_aligned["close"]
+            if _is_finite_pos(pc) and _is_finite_pos(latest_close):
+                latest_q["pct_change"] = round((latest_close - pc) / pc * 100.0, 2)
+                latest_q["amplitude"] = (
+                    round((latest_q["high"] - latest_q["low"]) / pc * 100.0, 2)
+                    if (latest_q["high"] is not None and latest_q["low"] is not None)
+                    else None
+                )
 
         # 收益窗口优先按主宽基交易日历对齐；若宽基历史不足则回退个股自身窗口
         def _aligned_stock_ret(lag: int) -> float | None:
@@ -2269,7 +2442,7 @@ def build_prod_brief(
             ).fetchone()
         )
 
-        # 全部已同步财报（硬过滤 report_date 与 disclosure_date <= as_of，杜绝前视泄漏）
+        # 全部已同步财报（硬过滤 report_date 与非空 disclosure_date <= as_of，杜绝前视泄漏）
         fins_all = [
             dict(r)
             for r in conn.execute(
@@ -2281,7 +2454,7 @@ def build_prod_brief(
                        roe_weighted, roe_deduct_weighted, gross_margin, net_margin, debt_ratio,
                        revenue_yoy, net_profit_yoy, current_ratio
                 FROM fuyao_financial_statement
-                WHERE code=? AND report_date <= ? AND (disclosure_date IS NULL OR disclosure_date <= ?)
+                WHERE code=? AND report_date <= ? AND disclosure_date IS NOT NULL AND disclosure_date <= ?
                 ORDER BY report_date DESC
                 """,
                 (code, as_of, as_of),
@@ -2679,14 +2852,20 @@ def build_prod_brief(
         if fu_ah:
             hk_snap = fu_ah.get("hk_snapshot") or {}
             ah_parts = []
+            ah_stale = fu_ah.get("is_fresh") is False
+            if ah_stale:
+                reasons = "、".join(fu_ah.get("stale_reasons") or ["数据滞后"])
+                ah_parts.append(f"**数据滞后，已暂停计算 A/H 溢价与联合估值**（{reasons}）")
+                stale_warnings.append(f"{code}({basic['name']}): A+H 跨市场对照滞后（{reasons}）")
             if hk_snap.get("last_price") is not None:
-                hk_px_str = f"`{fu_ah['hk_symbol']}` **{hk_snap['last_price']:.2f} HKD**"
-                if fu_ah.get("hk_price_cny") is not None and fu_ah.get("fx_hkdcnh") is not None:
+                hk_dt = f"`{hk_snap['trade_date']}`" if hk_snap.get("trade_date") else ""
+                hk_px_str = f"`{fu_ah['hk_symbol']}` **{hk_snap['last_price']:.2f} HKD**{(' ' + hk_dt) if hk_dt else ''}"
+                if not ah_stale and fu_ah.get("hk_price_cny") is not None and fu_ah.get("fx_hkdcnh") is not None:
                     hk_px_str += f"（折合 **{fu_ah['hk_price_cny']:.2f} CNY**，汇率 {fu_ah['fx_hkdcnh']:.5f}）"
                 ah_parts.append(hk_px_str)
-            if fu_ah.get("ah_premium_pct") is not None:
+            if not ah_stale and fu_ah.get("ah_premium_pct") is not None:
                 ah_parts.append(f"A/H 溢价率 **{fu_ah['ah_premium_pct']:+.2f}%**")
-            if fu_ah.get("ah_total_mcap_cny") is not None:
+            if not ah_stale and fu_ah.get("ah_total_mcap_cny") is not None:
                 ah_mcap_str = f"A+H 联合总市值 **{_fmt_yi(fu_ah['ah_total_mcap_cny'])} CNY**"
                 if fu_ah.get("ah_pe_ttm") is not None:
                     ah_mcap_str += f" / 联合 PE-TTM **{fu_ah['ah_pe_ttm']:.2f}**"
@@ -2971,9 +3150,8 @@ def build_prod_brief(
         }
         if is_v3:
             stock_payload["futu_enrichment"] = stock_futu
-            prev_q = quotes[-2] if len(quotes) >= 2 else None
-            prev_td = prev_q["trade_date"] if prev_q else None
-            prev_amt = prev_q["amount_yuan"] if prev_q else None
+            prev_td = prev_q_aligned["trade_date"] if prev_q_aligned else (expected_prev_td or None)
+            prev_amt = prev_q_aligned["amount_yuan"] if prev_q_aligned else None
             curr_amt = latest_q["amount_yuan"]
             amt_chg_pct = (
                 round((curr_amt / prev_amt - 1.0) * 100.0, 2)
@@ -3186,8 +3364,10 @@ def publish_prod_brief(
     use_futu: bool = True,
     started_at: str | None = None,
     duration_ms: int | None = None,
+    update_latest: bool = True,
+    allow_latest_rollback: bool = False,
 ) -> dict:
-    """执行强校验门禁；仅当全部硬校验通过时原子发布 Markdown + JSON + latest.json 清单并记录审计日志。"""
+    """执行强校验门禁；通过后写入不可变 releases/<run_id>/ 版本目录，校验双文件 SHA-256 后再原子切换 latest.json。"""
     plain_codes = list(dict.fromkeys(from_thscode(c) for c in codes))
     gate = validate_prod_snapshot(
         conn,
@@ -3242,14 +3422,35 @@ def publish_prod_brief(
     json_sha256 = hashlib.sha256(json_bytes).hexdigest()
 
     date_tag = gate["latest_trade_date"].replace("-", "")
-    md_path = out_dir / f"stock_analysis_report_{date_tag}.md"
-    json_path = out_dir / f"stock_analysis_report_{date_tag}.json"
+    run_id = f"{date_tag}_{datetime.now(SHANGHAI_TZ).strftime('%H%M%S')}_{uuid.uuid4().hex[:8]}"
+    md_name = f"stock_analysis_report_{date_tag}.md"
+    json_name = f"stock_analysis_report_{date_tag}.json"
+    release_dir = out_dir / "releases" / run_id
+    release_md = release_dir / md_name
+    release_json = release_dir / json_name
     manifest_path = out_dir / "latest.json"
 
-    _atomic_write_text(md_path, markdown_text)
-    _atomic_write_text(json_path, json_text)
+    # 第一步：写入不可变版本目录并立即读回验签，全程绝不触碰旧 latest.json 或顶层报告
+    _atomic_write_text(release_md, markdown_text)
+    _atomic_write_text(release_json, json_text)
+    if hashlib.sha256(release_md.read_bytes()).hexdigest() != brief_sha256:
+        raise OSError(f"不可变报告摘要回读校验失败：{release_md}")
+    if hashlib.sha256(release_json.read_bytes()).hexdigest() != json_sha256:
+        raise OSError(f"不可变 JSON 摘要回读校验失败：{release_json}")
 
-    conn.execute(
+    # 第二步：判定是否允许推进 latest.json（严防历史回放倒拨）
+    should_update_latest = bool(update_latest)
+    if should_update_latest and manifest_path.is_file() and not allow_latest_rollback:
+        try:
+            old_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            old_as_of = str(old_manifest.get("as_of") or "").strip()
+            if old_as_of and old_as_of > gate["latest_trade_date"]:
+                should_update_latest = False
+        except (OSError, ValueError, TypeError):
+            pass
+
+    # 第三步：记录审计日志
+    cur = conn.execute(
         """
         INSERT INTO fuyao_sync_run (
             run_at, started_at, finished_at, duration_ms, expected_trade_date,
@@ -3267,33 +3468,61 @@ def publish_prod_brief(
             1,
             json.dumps(gate, ensure_ascii=False),
             brief_sha256,
-            f"published {md_path.name} ({gate['latest_trade_date']})",
+            f"published {run_id}/{md_name} ({gate['latest_trade_date']})",
         ),
     )
+    sync_run_rowid = cur.lastrowid
     conn.commit()
 
-    manifest = {
-        "schema_version": json_payload["schema_version"],
-        "as_of": gate["latest_trade_date"],
-        "generated_at": json_payload["generated_at"],
-        "codes": plain_codes,
-        "md_file": md_path.name,
-        "json_file": json_path.name,
-        "md_sha256": brief_sha256,
-        "json_sha256": json_sha256,
-    }
-    _atomic_write_text(
-        manifest_path,
-        json.dumps(manifest, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
-    )
+    # 第四步：原子切换唯一指针 latest.json（失败时回写审计状态 publish_failed）
+    if should_update_latest:
+        manifest = {
+            "schema_version": json_payload["schema_version"],
+            "run_id": run_id,
+            "as_of": gate["latest_trade_date"],
+            "generated_at": json_payload["generated_at"],
+            "codes": plain_codes,
+            "md_file": f"releases/{run_id}/{md_name}",
+            "json_file": f"releases/{run_id}/{json_name}",
+            "md_sha256": brief_sha256,
+            "json_sha256": json_sha256,
+        }
+        try:
+            _atomic_write_text(
+                manifest_path,
+                json.dumps(manifest, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+            )
+        except Exception as exc:
+            try:
+                conn.execute(
+                    "UPDATE fuyao_sync_run SET status='publish_failed', message=? WHERE run_id=?",
+                    (f"latest.json 切换失败 ({run_id}): {exc}"[:500], sync_run_rowid),
+                )
+                conn.commit()
+            except Exception:
+                pass
+            raise
+
+        # 第五步：切换成功后再刷新顶层便捷副本（仅供人工查看；MCP 严格读 latest.json 指向的不可变版本）
+        _atomic_write_text(out_dir / md_name, markdown_text)
+        _atomic_write_text(out_dir / json_name, json_text)
+        out_md_path = out_dir / md_name
+        out_json_path = out_dir / json_name
+    else:
+        out_md_path = release_md
+        out_json_path = release_json
 
     return {
         "status": "success",
+        "run_id": run_id,
         "latest_trade_date": gate["latest_trade_date"],
         "brief_sha256": brief_sha256,
         "json_sha256": json_sha256,
-        "md_path": str(md_path),
-        "json_path": str(json_path),
+        "md_path": str(out_md_path),
+        "json_path": str(out_json_path),
+        "release_md_path": str(release_md),
+        "release_json_path": str(release_json),
         "manifest_path": str(manifest_path),
+        "latest_updated": should_update_latest,
         "warnings": gate["warnings"],
     }

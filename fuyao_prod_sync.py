@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import sqlite3
 import sys
 import time
 from datetime import datetime, timedelta
@@ -26,12 +28,14 @@ if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
 from astock.sources.fuyao import (
+    FuyaoApiError,
     FuyaoAuthError,
     FuyaoClient,
     FuyaoDailyLimitError,
     FuyaoError,
     SHANGHAI_TZ,
     _normalize_date,
+    from_thscode,
     load_api_key,
     load_base_url,
 )
@@ -135,6 +139,7 @@ def main(argv=None) -> int:
     parser.add_argument("--skip-non-trading-day", action="store_true", help="非 A 股交易日跳过同步与发布（退出码 0）")
     parser.add_argument("--skip-futu", action="store_true", help="跳过富途 OpenAPI 增量补充同步")
     parser.add_argument("--no-futu", action="store_true", help="禁用富途同步及缓存读取，强制输出纯扶摇 v2 底稿")
+    parser.add_argument("--allow-partial-latest", action="store_true", help="显式允许 --codes 子集覆盖正式目录 latest.json")
     args = parser.parse_args(argv)
 
     try:
@@ -159,6 +164,10 @@ def main(argv=None) -> int:
             print(f"[adhoc] 检测到 --codes 覆盖监控池，输出已自动隔离至 {out_dir}")
         else:
             out_dir = root / "reports" / "prod"
+
+        prod_dir_default = (root / "reports" / "prod").resolve()
+        has_codes_override = bool(args.codes and args.codes.strip())
+        update_latest = (not has_codes_override) or bool(args.allow_partial_latest) or (out_dir.resolve() != prod_dir_default)
 
         as_of_arg: str | None = _normalize_date(args.as_of).isoformat() if args.as_of else None
         expected_trade_date: str | None = None
@@ -191,108 +200,163 @@ def main(argv=None) -> int:
                 start_iso = (end_date - timedelta(days=max(30, int(args.days)))).isoformat()
                 end_iso = end_date.isoformat()
 
-                # 每个同步步骤独立短事务提交，避免长时网络请求期间持续占用 SQLite 写锁
-                with conn:
-                    b_stats = sync_prod_basic_and_boards(conn, client, codes)
-                print(
-                    f"[basic+boards] 同步 {b_stats['codes']} 只标的，{b_stats['boards']} 条板块，"
-                    f"发现 {len(b_stats['industry_indices'])} 个行业指数"
-                )
-                with conn:
-                    q_stats = sync_prod_daily_quotes(conn, client, codes, start_iso, end_iso)
-                print(f"[quotes] 写入 {q_stats['rows']} 条统一前复权日线")
+                # 在线同步全部写入独立暂存库；全部步骤与本轮覆盖校验通过后才原子回写主库，杜绝半截批次污染
+                use_staging = str(args.db) != ":memory:"
+                staging_path: Path | None = None
+                work_conn = conn
+                if use_staging:
+                    staging_path = args.db.with_name(f".{args.db.name}.staging.{os.getpid()}.db")
+                    for p in (staging_path, staging_path.with_name(staging_path.name + "-wal"), staging_path.with_name(staging_path.name + "-shm")):
+                        if p.exists():
+                            p.unlink()
+                    work_conn = sqlite3.connect(staging_path)
+                    work_conn.row_factory = sqlite3.Row
+                    work_conn.execute("PRAGMA foreign_keys=ON")
+                    conn.backup(work_conn)
 
-                all_indices = list(benchmarks) + list(b_stats["industry_indices"])
-                with conn:
-                    i_stats = sync_prod_index_quotes(conn, client, all_indices, start_iso, end_iso)
-                print(
-                    f"[indices] 写入 {i_stats['rows']} 条指数日线（覆盖 {i_stats['indices']} 个指数"
-                    f"{'，跳过 ' + ','.join(i_stats['skipped']) if i_stats['skipped'] else ''}）"
-                )
+                try:
+                    with work_conn:
+                        b_stats = sync_prod_basic_and_boards(work_conn, client, codes)
+                    print(
+                        f"[basic+boards] 同步 {b_stats['codes']} 只标的，{b_stats['boards']} 条板块，"
+                        f"发现 {len(b_stats['industry_indices'])} 个行业指数"
+                    )
+                    with work_conn:
+                        q_stats = sync_prod_daily_quotes(work_conn, client, codes, start_iso, end_iso)
+                    print(f"[quotes] 写入 {q_stats['rows']} 条统一前复权日线")
 
-                with conn:
-                    v_stats = sync_prod_valuations(conn, client, codes)
-                print(f"[valuations] 写入 {v_stats['rows']} 条 5 维估值快照（{v_stats.get('trade_date')}）")
+                    all_indices = list(benchmarks) + list(b_stats["industry_indices"])
+                    with work_conn:
+                        i_stats = sync_prod_index_quotes(work_conn, client, all_indices, start_iso, end_iso)
+                    print(
+                        f"[indices] 写入 {i_stats['rows']} 条指数日线（覆盖 {i_stats['indices']} 个指数"
+                        f"{'，跳过 ' + ','.join(i_stats['skipped']) if i_stats['skipped'] else ''}）"
+                    )
 
-                with conn:
-                    ca_stats = sync_prod_corporate_actions(conn, client, codes)
-                print(
-                    f"[corp_actions] 写入 {ca_stats['rows']} 条除权除息/分红记录"
-                    f"{'（跳过 ' + ','.join(ca_stats['skipped']) + '）' if ca_stats['skipped'] else ''}"
-                )
+                    with work_conn:
+                        v_stats = sync_prod_valuations(work_conn, client, codes)
+                    print(f"[valuations] 写入 {v_stats['rows']} 条 5 维估值快照（{v_stats.get('trade_date')}）")
 
-                with conn:
-                    f_stats = sync_prod_financials(conn, client, codes, limit=args.fin_limit)
-                print(f"[financials] 写入 {f_stats['rows']} 期三大财报+指标（指标缺期 {f_stats['indicator_errors']}）")
+                    with work_conn:
+                        ca_stats = sync_prod_corporate_actions(work_conn, client, codes)
+                    print(
+                        f"[corp_actions] 写入 {ca_stats['rows']} 条除权除息/分红记录"
+                        f"{'（跳过 ' + ','.join(ca_stats['skipped']) + '）' if ca_stats['skipped'] else ''}"
+                    )
 
-                with conn:
-                    n_stats = sync_prod_notices(conn, client, codes)
-                print(f"[notices] 保存 {n_stats['notices']} 条官方公告（新增结构化解读 {n_stats['interpreted']} 条）")
+                    with work_conn:
+                        f_stats = sync_prod_financials(work_conn, client, codes, limit=args.fin_limit)
+                    print(f"[financials] 写入 {f_stats['rows']} 期三大财报+指标（指标缺期 {f_stats['indicator_errors']}）")
 
-                if as_of_arg:
-                    latest_q_row = conn.execute(
-                        "SELECT MAX(trade_date) FROM fuyao_daily_quote WHERE trade_date <= ?",
-                        (as_of_arg,),
-                    ).fetchone()
-                else:
-                    latest_q_row = conn.execute("SELECT MAX(trade_date) FROM fuyao_daily_quote").fetchone()
-                latest_q_date = latest_q_row[0] if (latest_q_row and latest_q_row[0]) else None
+                    with work_conn:
+                        n_stats = sync_prod_notices(work_conn, client, codes)
+                    print(f"[notices] 保存 {n_stats['notices']} 条官方公告（新增结构化解读 {n_stats['interpreted']} 条）")
 
-                with conn:
-                    ms_stats = sync_prod_market_sentiment(conn, client)
-                print(
-                    f"[sentiment] 写入 {ms_stats['rows']} 条市场情绪温度计"
-                    f"（{ms_stats.get('trade_date')}, 涨停 {ms_stats.get('limit_up_count')}, "
-                    f"最高 {ms_stats.get('max_consecutive_board')} 板）"
-                )
-
-                with conn:
-                    sig_stats = sync_prod_special_signals(conn, client, codes, latest_trade_date=latest_q_date)
-                print(
-                    f"[signals] 异动 {sig_stats['anomalies']} 条 | "
-                    f"热股排名 {sig_stats['hot_ranks']} 条 | "
-                    f"龙虎榜机构 {sig_stats['dragon_tiger']} 条"
-                )
-
-                with conn:
-                    news_stats = sync_prod_filtered_news(conn, client, codes)
-                print(
-                    f"[news] 入库高相关资讯 {news_stats['saved']} 条"
-                    f"（严格过滤泛市场噪音 {news_stats['filtered_out']} 条）"
-                )
-
-                if not args.skip_futu and not args.no_futu:
                     if as_of_arg:
-                        latest_q_row = conn.execute(
+                        latest_q_row = work_conn.execute(
                             "SELECT MAX(trade_date) FROM fuyao_daily_quote WHERE trade_date <= ?",
                             (as_of_arg,),
                         ).fetchone()
                     else:
-                        latest_q_row = conn.execute("SELECT MAX(trade_date) FROM fuyao_daily_quote").fetchone()
+                        latest_q_row = work_conn.execute("SELECT MAX(trade_date) FROM fuyao_daily_quote").fetchone()
                     latest_q_date = latest_q_row[0] if (latest_q_row and latest_q_row[0]) else None
-                    try:
-                        from astock.sources.futu import FutuClient
-                        from astock.sources.futu_enrich import sync_futu_enrichment
 
-                        futu_client = FutuClient.from_env()
-                        with conn:
-                            fu_stats = sync_futu_enrichment(
-                                conn,
-                                futu_client,
-                                codes,
-                                ah_pairs=ah_pairs,
-                                overseas_peers=overseas_peers,
-                                as_of=latest_q_date,
-                            )
-                        print(
-                            f"[futu] 快照 {fu_stats['snapshots']} | 资金流 {fu_stats['capital_flows']} | "
-                            f"筹码 {fu_stats['chips']} | 一致预期 {fu_stats['consensus']} | "
-                            f"港股通 {fu_stats['stock_connect']} | 局部跳过 {len(fu_stats['errors'])}"
+                    with work_conn:
+                        ms_stats = sync_prod_market_sentiment(work_conn, client)
+                    print(
+                        f"[sentiment] 写入 {ms_stats['rows']} 条市场情绪温度计"
+                        f"（{ms_stats.get('trade_date')}, 涨停 {ms_stats.get('limit_up_count')}, "
+                        f"最高 {ms_stats.get('max_consecutive_board')} 板）"
+                    )
+
+                    with work_conn:
+                        sig_stats = sync_prod_special_signals(work_conn, client, codes, latest_trade_date=latest_q_date)
+                    print(
+                        f"[signals] 异动 {sig_stats['anomalies']} 条 | "
+                        f"热股排名 {sig_stats['hot_ranks']} 条 | "
+                        f"龙虎榜机构 {sig_stats['dragon_tiger']} 条"
+                    )
+
+                    with work_conn:
+                        news_stats = sync_prod_filtered_news(work_conn, client, codes)
+                    print(
+                        f"[news] 入库高相关资讯 {news_stats['saved']} 条"
+                        f"（严格过滤泛市场噪音 {news_stats['filtered_out']} 条）"
+                    )
+
+                    # 强制核验本轮在线采集覆盖，彻底杜绝“缓存里已有今日旧数据但本轮在线全返回空”误过关
+                    missing_fresh: list[str] = []
+                    for c in codes:
+                        p_code = from_thscode(c)
+                        if (
+                            (q_stats.get("per_code_rows") or {}).get(p_code, 0) <= 0
+                            or (q_stats.get("per_code_max_date") or {}).get(p_code) != expected_trade_date
+                        ):
+                            missing_fresh.append(f"quote:{p_code}")
+                        if (v_stats.get("per_code_dates") or {}).get(p_code) != expected_trade_date:
+                            missing_fresh.append(f"valuation:{p_code}")
+                    for b_code, _ in benchmarks:
+                        b_ths = str(b_code).strip().upper()
+                        if (i_stats.get("per_index_max_date") or {}).get(b_ths) != expected_trade_date:
+                            missing_fresh.append(f"benchmark:{b_ths}")
+                    if missing_fresh:
+                        raise FuyaoApiError(
+                            f"本轮在线同步未采集到目标交易日 {expected_trade_date} 完整核心数据"
+                            f"（{', '.join(missing_fresh)}），拒绝复用历史缓存"
                         )
-                        if fu_stats["errors"]:
-                            print("[futu-warn] " + "；".join(fu_stats["errors"][:5]))
-                    except Exception as exc:
-                        print(f"[futu-warn] 富途增量同步不可用，已自动降级继续扶摇发布：{exc}", file=sys.stderr)
+
+                    if not args.skip_futu and not args.no_futu:
+                        if as_of_arg:
+                            latest_q_row = work_conn.execute(
+                                "SELECT MAX(trade_date) FROM fuyao_daily_quote WHERE trade_date <= ?",
+                                (as_of_arg,),
+                            ).fetchone()
+                        else:
+                            latest_q_row = work_conn.execute("SELECT MAX(trade_date) FROM fuyao_daily_quote").fetchone()
+                        latest_q_date = latest_q_row[0] if (latest_q_row and latest_q_row[0]) else None
+                        try:
+                            from astock.sources.futu import FutuClient
+                            from astock.sources.futu_enrich import sync_futu_enrichment
+
+                            futu_client = FutuClient.from_env()
+                            with work_conn:
+                                fu_stats = sync_futu_enrichment(
+                                    work_conn,
+                                    futu_client,
+                                    codes,
+                                    ah_pairs=ah_pairs,
+                                    overseas_peers=overseas_peers,
+                                    as_of=latest_q_date,
+                                )
+                            print(
+                                f"[futu] 快照 {fu_stats['snapshots']} | 资金流 {fu_stats['capital_flows']} | "
+                                f"筹码 {fu_stats['chips']} | 一致预期 {fu_stats['consensus']} | "
+                                f"港股通 {fu_stats['stock_connect']} | 局部跳过 {len(fu_stats['errors'])}"
+                            )
+                            if fu_stats["errors"]:
+                                print("[futu-warn] " + "；".join(fu_stats["errors"][:5]))
+                        except Exception as exc:
+                            print(f"[futu-warn] 富途增量同步不可用，已自动降级继续扶摇发布：{exc}", file=sys.stderr)
+
+                    if use_staging:
+                        work_conn.backup(conn)
+                finally:
+                    if use_staging:
+                        try:
+                            work_conn.close()
+                        except Exception:
+                            pass
+                        if staging_path is not None:
+                            for p in (
+                                staging_path,
+                                staging_path.with_name(staging_path.name + "-wal"),
+                                staging_path.with_name(staging_path.name + "-shm"),
+                            ):
+                                if p.exists():
+                                    try:
+                                        p.unlink()
+                                    except OSError:
+                                        pass
 
             duration_ms = max(0, int((time.monotonic() - t0) * 1000))
             pub = publish_prod_brief(
@@ -307,14 +371,20 @@ def main(argv=None) -> int:
                 use_futu=(not args.no_futu),
                 started_at=started_at,
                 duration_ms=duration_ms,
+                update_latest=update_latest,
+                allow_latest_rollback=False,
             )
             print(
                 f"[gate=PASS] 交易日 {pub['latest_trade_date']} | SHA-256={pub['brief_sha256'][:12]} | "
                 f"已原子发布至 {pub['md_path']}"
+                + ("" if pub.get("latest_updated", True) else "（未更新正式 latest.json）")
             )
             if pub["warnings"]:
                 print(f"[warnings] {len(pub['warnings'])} 条提示：" + "；".join(pub["warnings"]))
             return 0
+        except QualityGateError:
+            # 门禁失败已由 publish_prod_brief 落盘 gate_failed，此处严禁二次写入 sync_error
+            raise
         except FuyaoDailyLimitError as exc:
             try:
                 record_sync_failure(

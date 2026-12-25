@@ -1192,13 +1192,13 @@ class FuyaoProdTests(unittest.TestCase):
             ).fetchone()
             self.assertAlmostEqual(row_ok["float_market_cap"], 2860e8)
 
-            # Second sync_prod_valuations with 3002 must not wipe existing float_market_cap
+            # R6: Second sync_prod_valuations with 3002 must overwrite float_market_cap to NULL (no stale COALESCE)
             with upgraded:
                 sync_prod_valuations(upgraded, client_degrade, ["601225"])
             row_kept = upgraded.execute(
                 "SELECT float_market_cap FROM fuyao_valuation_snapshot WHERE code='601225' AND trade_date='2026-12-23'"
             ).fetchone()
-            self.assertAlmostEqual(row_kept["float_market_cap"], 2860e8)
+            self.assertIsNone(row_kept["float_market_cap"])
 
             # Verify sync_prod_financials only keeps roe_deduct_weighted for 06-30/12-31 and scrubs dirty Q1/Q3 to NULL
             upgraded.execute(

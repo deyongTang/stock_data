@@ -191,8 +191,10 @@ def sync_futu_enrichment(
                 t_date = (
                     _parse_date_str(item.get("data_date"), market)
                     or _ms_to_market_date(data_time_ms, market)
-                    or default_date
                 )
+                if not t_date:
+                    stats["errors"].append(f"snapshot[{sym}]: 缺少有效时间戳/日期，已拒写")
+                    continue
                 snap_dates[sym] = t_date
 
                 is_fx = market == "FX"
@@ -353,7 +355,10 @@ def sync_futu_enrichment(
             for item in items:
                 if not isinstance(item, dict):
                     continue
-                t_date = _sec_to_market_date(item.get("timestamp"), market) or snap_dates.get(sym) or default_date
+                t_date = _sec_to_market_date(item.get("timestamp"), market)
+                if not t_date:
+                    stats["errors"].append(f"chip[{sym}]: 缺少有效 timestamp，已拒写")
+                    continue
                 conn.execute(
                     """
                     INSERT INTO futu_chip_distribution (
@@ -427,7 +432,10 @@ def sync_futu_enrichment(
             if not has_any:
                 continue
 
-            t_date = (as_of.strip()[:10] if as_of else None) or snap_dates.get(hk_sym) or default_date
+            t_date = snap_dates.get(hk_sym) or (as_of.strip()[:10] if as_of else None)
+            if not t_date:
+                stats["errors"].append(f"stock_connect[{hk_sym}]: 缺少港股快照日期与显式 as_of，已拒写")
+                continue
             latest_flag_raw = sc_data.get("latest_daily_data")
             latest_flag = (
                 None
@@ -492,6 +500,11 @@ def _sync_consensus_one(
         num_analysts = _to_int(data.get("num_of_target_analysts"), zero_is_none=True)
         if all(v is None for v in (avg_t, hi_t, lo_t, rating)) and not total:
             return
+        market = _market_of(symbol)
+        raw_upd_str = str(data.get("update_time_str")).strip() if data.get("update_time_str") else None
+        upd_date = _parse_date_str(raw_upd_str, market) or _sec_to_market_date(data.get("update_time"), market)
+        stored_upd_str = raw_upd_str or upd_date
+        eff_as_of_date = max(as_of_date, upd_date) if (upd_date and len(upd_date) == 10) else as_of_date
         conn.execute(
             """
             INSERT INTO futu_analyst_consensus (
@@ -517,8 +530,8 @@ def _sync_consensus_one(
             """,
             (
                 symbol,
-                as_of_date,
-                str(data.get("update_time_str")).strip() if data.get("update_time_str") else None,
+                eff_as_of_date,
+                stored_upd_str,
                 rating,
                 total,
                 _to_float(data.get("strong_buy")),
@@ -615,11 +628,11 @@ def _latest_consensus(
                strong_buy, buy, hold, underperform, sell,
                average_target, highest_target, lowest_target, num_of_target_analysts
         FROM futu_analyst_consensus
-        WHERE symbol=? AND as_of_date <= ?
+        WHERE symbol=? AND as_of_date <= ? AND (update_time_str IS NULL OR substr(update_time_str, 1, 10) <= ?)
         ORDER BY as_of_date DESC
         LIMIT 1
         """,
-        (symbol, as_of),
+        (symbol, as_of, as_of),
     ).fetchone()
     if row is None:
         return None
@@ -641,6 +654,8 @@ def load_futu_context(
     ah_pairs: dict[str, str] | None = None,
     overseas_peers: Sequence[dict] | None = None,
     a_prices: dict[str, float] | None = None,
+    expected_prev_dates: dict[str, str] | None = None,
+    trading_dates_by_code: dict[str, Sequence[str]] | None = None,
 ) -> dict:
     """从 `futu_*` 物理隔离表中读取截至 `as_of` 的增量上下文，缺失或空表时优雅回退。"""
     empty = {
@@ -671,9 +686,13 @@ def load_futu_context(
                 "symbol": fx_sym,
                 "last_price": fx_snap["last_price"],
                 "trade_date": fx_snap["trade_date"],
+                "age_days": fx_snap["age_days"],
+                "is_fresh": fx_snap["is_fresh"],
             }
 
-    fx_hkdcnh = (fx_map.get("HKDCNH") or {}).get("last_price")
+    fx_hkdcnh_info = fx_map.get("HKDCNH")
+    fx_hkdcnh = (fx_hkdcnh_info or {}).get("last_price")
+    fx_hkdcnh_fresh = bool(fx_hkdcnh_info and fx_hkdcnh_info.get("is_fresh"))
 
     # 海外同行映射
     peer_list: list[dict] = []
@@ -691,6 +710,8 @@ def load_futu_context(
             "name": str(peer.get("name") or p_snap.get("name") or p_sym),
             "role": str(peer.get("role") or ""),
             "trade_date": p_snap["trade_date"],
+            "age_days": p_snap["age_days"],
+            "is_fresh": p_snap["is_fresh"],
             "last_price": last_p,
             "pct_1d": round(_pct_change(last_p, p_snap.get("prev_close_price")), 2)
             if _pct_change(last_p, p_snap.get("prev_close_price")) is not None
@@ -745,12 +766,32 @@ def load_futu_context(
             ).fetchall()
             if cf_rows:
                 day_1 = dict(cf_rows[0])
-                days_5 = min(len(cf_rows), 5)
-                days_20 = len(cf_rows)
-                vals_5 = [r["main_in_flow"] for r in cf_rows[:days_5] if r["main_in_flow"] is not None]
-                vals_20 = [r["main_in_flow"] for r in cf_rows[:days_20] if r["main_in_flow"] is not None]
-                valid_days_5 = len(vals_5)
-                valid_days_20 = len(vals_20)
+                cf_by_date = {r["trade_date"]: r["main_in_flow"] for r in cf_rows}
+                td_seq = list((trading_dates_by_code or {}).get(code) or [])
+                if td_seq and len(td_seq) >= 5:
+                    win5 = td_seq[-5:]
+                    vals_5_strict = [cf_by_date.get(d) for d in win5]
+                    valid_days_5 = sum(1 for v in vals_5_strict if v is not None)
+                    days_5 = 5
+                    sum_5d = sum(vals_5_strict) if valid_days_5 == 5 else None
+                else:
+                    days_5 = min(len(cf_rows), 5)
+                    vals_5 = [r["main_in_flow"] for r in cf_rows[:days_5] if r["main_in_flow"] is not None]
+                    valid_days_5 = len(vals_5)
+                    sum_5d = sum(vals_5) if (days_5 == 5 and valid_days_5 == 5) else None
+
+                if td_seq and len(td_seq) >= 20:
+                    win20 = td_seq[-20:]
+                    vals_20_strict = [cf_by_date.get(d) for d in win20]
+                    valid_days_20 = sum(1 for v in vals_20_strict if v is not None)
+                    days_20 = 20
+                    sum_20d = sum(vals_20_strict) if valid_days_20 == 20 else None
+                else:
+                    days_20 = len(cf_rows)
+                    vals_20 = [r["main_in_flow"] for r in cf_rows[:days_20] if r["main_in_flow"] is not None]
+                    valid_days_20 = len(vals_20)
+                    sum_20d = sum(vals_20) if (days_20 == 20 and valid_days_20 == 20) else None
+
                 cf_age = _age_days(day_1["trade_date"], as_of)
                 cf_ctx = {
                     "latest_date": day_1["trade_date"],
@@ -759,13 +800,13 @@ def load_futu_context(
                     "day_1": day_1,
                     "days_5": days_5,
                     "valid_days_5": valid_days_5,
-                    "sum_5d_main_in_flow": sum(vals_5) if (days_5 == 5 and valid_days_5 == 5) else None,
+                    "sum_5d_main_in_flow": sum_5d,
                     "days_20": days_20,
                     "valid_days_20": valid_days_20,
-                    "sum_20d_main_in_flow": sum(vals_20) if (days_20 == 20 and valid_days_20 == 20) else None,
+                    "sum_20d_main_in_flow": sum_20d,
                 }
 
-        # 筹码分布（取近 2 条用于计算 profit_ratio 日环比）
+        # 筹码分布（取近 2 条用于计算 profit_ratio 日环比，严格校验上一交易日）
         chip_ctx = None
         if "futu_chip_distribution" in tables:
             chip_rows = conn.execute(
@@ -786,12 +827,21 @@ def load_futu_context(
                 chip_ctx["age_days"] = chip_age
                 chip_ctx["is_fresh"] = _is_market_fresh(market, chip_age)
                 prev_chip = dict(chip_rows[1]) if len(chip_rows) >= 2 else None
-                chip_ctx["prev_trade_date"] = prev_chip["trade_date"] if prev_chip else None
+                prev_td_str = prev_chip["trade_date"] if prev_chip else None
+                chip_ctx["prev_trade_date"] = prev_td_str
                 curr_pr = chip_ctx.get("profit_ratio")
                 prev_pr = prev_chip.get("profit_ratio") if prev_chip else None
+                prev_is_adjacent = False
+                if prev_td_str:
+                    exp_prev = (expected_prev_dates or {}).get(code)
+                    if exp_prev:
+                        prev_is_adjacent = (prev_td_str == exp_prev)
+                    else:
+                        gap = _age_days(prev_td_str, chip_ctx["trade_date"])
+                        prev_is_adjacent = (gap is not None and 1 <= gap <= 4)
                 chip_ctx["profit_ratio_delta_pct"] = (
                     round(curr_pr - prev_pr, 2)
-                    if (curr_pr is not None and prev_pr is not None)
+                    if (prev_is_adjacent and curr_pr is not None and prev_pr is not None)
                     else None
                 )
 
@@ -831,23 +881,34 @@ def load_futu_context(
                 hk_snap.get("last_price") if hk_snap else None,
             )
             if hk_snap or sc_row or hk_cons:
+                stale_reasons: list[str] = []
+                hk_fresh = bool(hk_snap and hk_snap.get("is_fresh"))
+                if hk_snap and not hk_fresh:
+                    stale_reasons.append(f"港股快照滞后({hk_snap.get('trade_date')})")
+                if fx_hkdcnh_info and not fx_hkdcnh_fresh:
+                    stale_reasons.append(f"HKDCNH汇率滞后({fx_hkdcnh_info.get('trade_date')})")
+                a_snap_fresh = bool(snap and snap.get("is_fresh"))
+                ah_pair_fresh = hk_fresh and fx_hkdcnh_fresh
+
                 hk_last = hk_snap.get("last_price") if hk_snap else None
                 hk_price_cny = (
                     (hk_last * fx_hkdcnh)
-                    if (hk_last is not None and hk_last > 0 and fx_hkdcnh is not None and fx_hkdcnh > 0)
+                    if (ah_pair_fresh and hk_last is not None and hk_last > 0 and fx_hkdcnh is not None and fx_hkdcnh > 0)
                     else None
                 )
                 ah_premium_pct = (
                     ((ref_price / hk_price_cny - 1.0) * 100.0)
-                    if (ref_price is not None and ref_price > 0 and hk_price_cny is not None and hk_price_cny > 0)
+                    if (ah_pair_fresh and ref_price is not None and ref_price > 0 and hk_price_cny is not None and hk_price_cny > 0)
                     else None
                 )
-                a_issued = snap.get("issued_shares") if snap else None
-                hk_outstanding = hk_snap.get("outstanding_shares") if hk_snap else None
+                a_issued = snap.get("issued_shares") if (snap and a_snap_fresh) else None
+                hk_outstanding = hk_snap.get("outstanding_shares") if (hk_snap and hk_fresh) else None
                 a_shares = (
                     (a_issued - hk_outstanding)
                     if (
-                        a_issued is not None
+                        ah_pair_fresh
+                        and a_snap_fresh
+                        and a_issued is not None
                         and a_issued > 0
                         and hk_outstanding is not None
                         and hk_outstanding > 0
@@ -858,7 +919,9 @@ def load_futu_context(
                 ah_total_mcap_cny = (
                     (a_shares * ref_price + hk_outstanding * hk_price_cny)
                     if (
-                        a_shares is not None
+                        ah_pair_fresh
+                        and a_snap_fresh
+                        and a_shares is not None
                         and a_shares > 0
                         and ref_price is not None
                         and ref_price > 0
@@ -872,7 +935,7 @@ def load_futu_context(
                 ah_ctx = {
                     "hk_symbol": hk_sym,
                     "hk_snapshot": hk_snap,
-                    "fx_hkdcnh": fx_hkdcnh,
+                    "fx_hkdcnh": fx_hkdcnh if fx_hkdcnh_fresh else None,
                     "hk_price_cny": hk_price_cny,
                     "a_price_used": ref_price,
                     "ah_premium_pct": round(ah_premium_pct, 2) if ah_premium_pct is not None else None,
@@ -882,6 +945,8 @@ def load_futu_context(
                     "ah_pe_ttm": None,
                     "stock_connect": sc_row,
                     "hk_consensus": hk_cons,
+                    "is_fresh": ah_pair_fresh,
+                    "stale_reasons": stale_reasons,
                 }
 
         if any(x is not None for x in (snap, cf_ctx, chip_ctx, cons_ctx, ah_ctx)):

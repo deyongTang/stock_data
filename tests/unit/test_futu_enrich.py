@@ -558,7 +558,7 @@ class FutuEnrichTests(unittest.TestCase):
         self.conn.execute("DELETE FROM fuyao_notice")
         self.conn.execute("DELETE FROM fuyao_stock_anomaly")
         self.conn.execute("DELETE FROM futu_capital_flow")
-        self.conn.execute("UPDATE fuyao_daily_quote SET close=38.2, high=39.0, pct_change=0.5 WHERE code='688825' AND trade_date='2026-12-23'")
+        self.conn.execute("UPDATE fuyao_daily_quote SET open=36.3, low=36.0, close=36.5, high=39.0, pct_change=0.55 WHERE code='688825' AND trade_date='2026-12-23'")
         self.conn.commit()
         pub_q = publish_prod_brief(self.conn, ["688825", "688981"], DEFAULT_BENCHMARKS, self.out_dir)
         md_q = Path(pub_q["md_path"]).read_text(encoding="utf-8")

@@ -129,7 +129,9 @@ def main(argv=None) -> int:
                 print(brief)
             return 0
 
-        if not args.allow_legacy_db and db_file.resolve() == database_path().resolve():
+        root_legacy_db = (Path(__file__).resolve().parent / "a_stock.db").resolve()
+        resolved_target = db_file.resolve()
+        if not args.allow_legacy_db and resolved_target in {database_path().resolve(), root_legacy_db}:
             print(
                 f"error: 拒绝默认写入归档库 {db_file}。"
                 "日常生产请使用 fuyao_prod_sync.py；调试请通过 --db /abs/path/to/scratch.db 指定独立库，"
