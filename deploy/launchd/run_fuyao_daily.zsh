@@ -48,4 +48,13 @@ print -r -- "[$(date '+%Y-%m-%d %H:%M:%S')] start fuyao_daily"
 /Users/deyong/miniconda3/bin/python3 -B fuyao_prod_sync.py --pool config/watch_pool.json --out-dir reports/prod --skip-non-trading-day
 rc=$?
 print -r -- "[$(date '+%Y-%m-%d %H:%M:%S')] end fuyao_daily exit=$rc"
+if [[ "$rc" -eq 0 ]]; then
+  today_sh="$(date '+%Y-%m-%d')"
+  /Users/deyong/miniconda3/bin/python3 -B deliver_prod_report.py --prod-dir reports/prod --expected-date "$today_sh"
+  deliver_rc=$?
+  print -r -- "[$(date '+%Y-%m-%d %H:%M:%S')] deliver_prod_report exit=$deliver_rc"
+  if [[ "$deliver_rc" -ne 0 ]]; then
+    rc="$deliver_rc"
+  fi
+fi
 exit "$rc"
