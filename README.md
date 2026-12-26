@@ -148,7 +148,8 @@ stock_data/
 - **[第 4 讲：主力资金流、筹码分布、A+H 溢价与市场情绪](docs/academy/04-capital-chips-and-sentiment.md)**
 - **[第 5 讲：组合风控、绩效归因与量化/AI 交易四大防骗铁律](docs/academy/05-risk-attribution-and-quant-traps.md)**
 
-### 工程架构与运维手册
+### 工程架构、合作伙伴接入与运维手册
+- **合作伙伴零基础接入教程**：[合作伙伴 10 分钟接入与 AI 提示词使用全教程（保姆级）](prompts/PARTNER_GUIDE.md)
 - **系统架构图**：[系统核心架构与设计图（6张 Mermaid 图）](docs/architecture/system-design.md)
 - **模拟盘与复盘手册**：[多账户模拟盘、Excel 配置与周度复盘运维指南](docs/operations/paper-trading-and-review-guide.md)
 - **数据管线手册**：[生产级双源数据管线运行与验收手册](docs/operations/fuyao-production-pipeline.md)

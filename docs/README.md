@@ -30,6 +30,7 @@
 
 ## 二、当前生产主线文档（M0–M5 全量基线，2026-12）
 
+- [合作伙伴 10 分钟接入与 AI 提示词使用全教程（保姆级）](../prompts/PARTNER_GUIDE.md)
 - [系统核心架构与设计图（三库 37 表 + 6 张 Mermaid 图）](architecture/system-design.md)
 - [多账户模拟盘、在线 Excel 配置与周度复盘运维指南](operations/paper-trading-and-review-guide.md)
 - [同花顺扶摇生产级双源数据管线运行与验收手册](operations/fuyao-production-pipeline.md)

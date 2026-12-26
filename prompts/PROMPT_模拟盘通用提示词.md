@@ -64,6 +64,7 @@
   "as_of": "YYYY-MM-DD（必须填今日数据底稿的交易日，不要填明天）",
   "track": "A_daily",
   "model": "填写你的模型名称，如 Gemini-2.5-Pro 或 GPT-5",
+  "prompt_version": "v1.0",
   "decisions": [
     {
       "code": "688825",
