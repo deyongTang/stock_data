@@ -2,7 +2,7 @@
   "schema_version": 1,
   "pool_config": "config/watch_pool.json",
   "etf_pool_config": "config/etf_pool.json",
-  "default_initial_cash": 200000.0,
+  "default_initial_cash": 1000000.0,
   "fee_rules": {
     "commission_rate": 0.00025,
     "min_commission": 5.0,
@@ -26,7 +26,7 @@
   },
   "watchlist_limits": {
     "max_personal_codes_per_account": 5,
-    "max_total_pool_codes": 15
+    "max_total_pool_codes": 20
   },
   "accounts": [
     {
@@ -35,7 +35,7 @@
       "owner": "deyong",
       "track": "A_daily",
       "asset_type": "stock",
-      "initial_cash": 200000.0,
+      "initial_cash": 1000000.0,
       "start_date": "2026-12-25",
       "enabled": true,
       "description": "A线：个股日线短波段对照账户（每日盘后决策，次日OHLC客观撮合）"
@@ -46,7 +46,7 @@
       "owner": "deyong",
       "track": "B_weekly",
       "asset_type": "stock",
-      "initial_cash": 200000.0,
+      "initial_cash": 1000000.0,
       "start_date": "2026-12-25",
       "enabled": true,
       "description": "B线：个股周线趋势对照账户（每周五复盘，未来1–4周配置，5日窗口续挂）"
@@ -57,7 +57,7 @@
       "owner": "deyong",
       "track": "C_etf_weekly",
       "asset_type": "etf",
-      "initial_cash": 200000.0,
+      "initial_cash": 1000000.0,
       "start_date": "2026-12-25",
       "max_single_weight_pct": 50.0,
       "enabled": true,
@@ -69,7 +69,7 @@
       "owner": "liuhongjing",
       "track": "A_daily",
       "asset_type": "stock",
-      "initial_cash": 200000.0,
+      "initial_cash": 1000000.0,
       "start_date": "2026-12-25",
       "enabled": true,
       "description": "合作伙伴日线短波段策略对照账户（共用同一数据源与撮合规则）"
@@ -80,7 +80,7 @@
       "owner": "xukai",
       "track": "A_daily",
       "asset_type": "stock",
-      "initial_cash": 200000.0,
+      "initial_cash": 1000000.0,
       "start_date": "2026-12-25",
       "enabled": true,
       "description": "合作伙伴日线短波段策略对照账户（共用同一数据源与撮合规则）"
@@ -91,20 +91,20 @@
       "benchmark_id": "benchmark_equal",
       "display_name": "基准-个股池等权持有",
       "type": "equal_weight_pool",
-      "initial_cash": 200000.0
+      "initial_cash": 1000000.0
     },
     {
       "benchmark_id": "benchmark_hs300",
       "display_name": "基准-沪深300指数",
       "type": "index",
       "thscode": "000300.SH",
-      "initial_cash": 200000.0
+      "initial_cash": 1000000.0
     },
     {
       "benchmark_id": "benchmark_etf_balanced",
       "display_name": "基准-全天候静态ETF(50股/25金/25债)",
       "type": "etf_weighted",
-      "initial_cash": 200000.0
+      "initial_cash": 1000000.0
     }
   ]
 }

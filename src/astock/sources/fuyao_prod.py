@@ -951,9 +951,13 @@ def sync_prod_valuations(
     conn: sqlite3.Connection,
     client: FuyaoClient,
     codes: Sequence[str],
+    *,
+    expected_trade_date: str | None = None,
+    allow_non_trading_snap_align: bool = False,
 ) -> dict:
     """逐批同步全部 5 项权威估值快照（PE-TTM/PE-MRQ/PB-MRQ/PS-TTM/PCF-TTM）与竞价流通市值，严格隔离时间戳。"""
     thscodes = list(dict.fromkeys(to_thscode(c) for c in codes))
+    exp_date = _normalize_date(expected_trade_date).isoformat() if expected_trade_date else None
     now = now_local()
     written = 0
     auction_date_mismatch = 0
@@ -1027,6 +1031,33 @@ def sync_prod_valuations(
             if exc.code not in (3001, 3002, 3004):
                 raise
 
+        # 仅在明确确认非交易日且外层墙钟晚于最近已收盘交易日时，强校验价格一致(<=0.5%)后才对齐落库日期
+        save_date = v_date
+        if allow_non_trading_snap_align and exp_date and v_date > exp_date:
+            comparable = 0
+            all_match = True
+            for ths in batch:
+                if ths not in val_map:
+                    continue
+                p = price_map.get(ths) or {}
+                last_px = _to_float_or_none(p.get("last_price"))
+                if not _is_finite_pos(last_px):
+                    continue
+                code = from_thscode(ths)
+                q_row = conn.execute(
+                    "SELECT close FROM fuyao_daily_quote WHERE code=? AND trade_date=?",
+                    (code, exp_date),
+                ).fetchone()
+                q_close = _to_float_or_none(q_row[0]) if q_row else None
+                if not _is_finite_pos(q_close):
+                    continue
+                comparable += 1
+                if abs(last_px - q_close) / q_close > 0.005:
+                    all_match = False
+                    break
+            if comparable >= 1 and all_match:
+                save_date = exp_date
+
         for ths in batch:
             v = val_map.get(ths)
             if not v:
@@ -1053,7 +1084,7 @@ def sync_prod_valuations(
                 """,
                 (
                     code,
-                    v_date,
+                    save_date,
                     v_quote_time,
                     _to_float_or_none(p.get("last_price")),
                     _to_float_or_none(v.get("pe_ttm")),
@@ -1066,8 +1097,8 @@ def sync_prod_valuations(
                 ),
             )
             written += 1
-            synced_dates.add(v_date)
-            per_code_dates[code] = v_date
+            synced_dates.add(save_date)
+            per_code_dates[code] = save_date
 
     trade_date_out = max(synced_dates) if synced_dates else None
     return {

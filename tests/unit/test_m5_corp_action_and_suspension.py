@@ -17,9 +17,14 @@ if str(ROOT) not in sys.path:
 
 import fuyao_prod_sync
 from astock.paper.engine import init_paper_db, run_paper_trading
-from astock.sources.fuyao import FuyaoApiError, date_to_ms
+from astock.sources.fuyao import FuyaoApiError, date_to_ms, ms_to_compact_time
 from astock.sources.fuyao_etf import init_etf_db, sync_etf_dividends
-from astock.sources.fuyao_prod import init_prod_db, publish_prod_brief, validate_prod_snapshot
+from astock.sources.fuyao_prod import (
+    init_prod_db,
+    publish_prod_brief,
+    sync_prod_valuations,
+    validate_prod_snapshot,
+)
 
 
 def _seed_prod_stock(
@@ -302,7 +307,7 @@ class TestM5CorpActionAndSuspension(unittest.TestCase):
                     c.execute("INSERT OR REPLACE INTO fuyao_daily_quote (code, trade_date, open, close, high, low, volume_shares, volume_lots, amount_yuan, change, pct_change, amplitude, adjust, fetched_at) VALUES ('601225', ?, 20, 20.5, 20.6, 19.9, 1e6, 1e4, 2e7, 0.5, 2.5, 3.5, 'forward', '2026-12-25')", (d,))
                 return {"rows": 1, "per_code_rows": {"601225": 1, "600580": 0}, "per_code_max_date": {"601225": "2026-12-25", "600580": "2026-12-24"}}
 
-            def _mock_val(c, cl, codes):
+            def _mock_val(c, cl, codes, **kw):
                 c.execute("INSERT OR REPLACE INTO fuyao_valuation_snapshot (code, trade_date, quote_time, close, pe_ttm, pe_mrq, pb_mrq, ps_ttm, pcf_ttm, float_market_cap, fetched_at) VALUES ('601225', '2026-12-25', '150000', 20.5, 10, 10, 1.5, 2, 8, 1e11, '2026-12-25')")
                 return {"rows": 1, "trade_date": "2026-12-25", "per_code_dates": {"601225": "2026-12-25"}}
 
@@ -356,6 +361,191 @@ class TestM5CorpActionAndSuspension(unittest.TestCase):
                 rc2 = fuyao_prod_sync.main(["--pool", str(pool_file), "--db", str(db), "--out-dir", str(out_dir), "--as-of", "2026-12-26", "--no-futu"])
             self.assertNotEqual(rc2, 0)
             self.assertEqual(json.loads((out_dir / "latest.json").read_text(encoding="utf-8"))["as_of"], "2026-12-25")
+
+    def test_05_non_trading_day_valuation_align_passes_when_prices_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / "prod.db"
+            conn = init_prod_db(db)
+            dates = ["2026-12-23", "2026-12-24", "2026-12-25"]
+            _seed_prod_index(conn, "000300.SH", "沪深300", dates)
+            _seed_prod_stock(conn, "688825", "长鑫科技", dates, last_val_date="2026-12-24", price=36.98)
+            _seed_prod_stock(conn, "601225", "陕西煤业", dates, last_val_date="2026-12-24", price=20.00)
+            conn.commit()
+
+            # Simulate weekend 2026-12-26 10:15:00 wall-clock timestamp with 2026-12-25 close prices
+            sat_ts = date_to_ms("2026-12-26") + 10 * 3600 * 1000 + 15 * 60 * 1000
+            expected_qt = ms_to_compact_time(sat_ts)
+
+            class _WeekendClient:
+                def get(self, path, params=None):
+                    if path == "/api/a-share/valuations/snapshot":
+                        return {
+                            "timestamp": sat_ts,
+                            "item": [
+                                {"thscode": "688825.SH", "pe_ttm": 18.034814, "pe_mrq": 18.0, "pb_mrq": 2.5, "ps_ttm": 4.0, "pcf_ttm": 12.0},
+                                {"thscode": "601225.SH", "pe_ttm": 9.8, "pe_mrq": 9.5, "pb_mrq": 1.8, "ps_ttm": 1.2, "pcf_ttm": 7.0},
+                            ],
+                        }
+                    if path == "/api/a-share/prices/snapshot":
+                        return {
+                            "timestamp": sat_ts,
+                            "item": [
+                                {"thscode": "688825.SH", "last_price": 36.98},
+                                # Within 0.5% tolerance (0.25% diff)
+                                {"thscode": "601225.SH", "last_price": 20.05},
+                            ],
+                        }
+                    if path == "/api/a-share/auction/snapshot":
+                        return {
+                            "timestamp": sat_ts,
+                            "item": [
+                                {"thscode": "688825.SH", "float_market_cap": 1.2e11},
+                                {"thscode": "601225.SH", "float_market_cap": 1.9e11},
+                            ],
+                        }
+                    raise AssertionError(f"unexpected endpoint: {path}")
+
+            stats = sync_prod_valuations(
+                conn,
+                _WeekendClient(),
+                ["688825", "601225"],
+                expected_trade_date="2026-12-25",
+                allow_non_trading_snap_align=True,
+            )
+            self.assertEqual(stats["rows"], 2)
+            self.assertEqual(stats["trade_date"], "2026-12-25")
+            self.assertEqual(stats["per_code_dates"], {"688825": "2026-12-25", "601225": "2026-12-25"})
+
+            row = conn.execute(
+                "SELECT trade_date, quote_time, pe_ttm, close FROM fuyao_valuation_snapshot WHERE code='688825' AND trade_date='2026-12-25'"
+            ).fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual(row["quote_time"], expected_qt)
+            self.assertAlmostEqual(row["pe_ttm"], 18.034814, places=6)
+            sat_cnt = conn.execute("SELECT COUNT(*) FROM fuyao_valuation_snapshot WHERE trade_date='2026-12-26'").fetchone()[0]
+            self.assertEqual(sat_cnt, 0)
+
+            gate = validate_prod_snapshot(
+                conn, ["688825", "601225"], [("000300.SH", "沪深300")], expected_trade_date="2026-12-25"
+            )
+            self.assertTrue(gate["passed"], f"unexpected errors: {gate['errors']}")
+            conn.close()
+
+            # Verify CLI wiring passes allow_non_trading_snap_align=True only when not as_of and is_trading is False
+            pool_file = root / "pool.json"
+            pool_file.write_text(json.dumps({"codes": ["688825"], "benchmarks": [{"thscode": "000300.SH", "name": "沪深300"}]}), encoding="utf-8")
+            captured: list[tuple[bool, str | None, bool]] = []
+
+            for is_td, extra_args, exp_flag in (
+                (False, [], True),
+                (True, [], False),
+                (False, ["--as-of", "2026-12-25"], False),
+            ):
+                def _cap_val(c, cl, codes, *, expected_trade_date=None, allow_non_trading_snap_align=False):
+                    captured.append((is_td, expected_trade_date, allow_non_trading_snap_align))
+                    raise FuyaoApiError("stop after capture")
+
+                with (
+                    mock.patch.object(fuyao_prod_sync, "load_api_key", return_value="fake"),
+                    mock.patch.object(fuyao_prod_sync, "FuyaoClient", return_value=mock.MagicMock()),
+                    mock.patch.object(fuyao_prod_sync, "is_a_share_trading_day", return_value=is_td),
+                    mock.patch.object(fuyao_prod_sync, "latest_a_share_trading_day", return_value="2026-12-25"),
+                    mock.patch.object(fuyao_prod_sync, "sync_prod_basic_and_boards", return_value={"codes": 1, "boards": 0, "industry_indices": []}),
+                    mock.patch.object(fuyao_prod_sync, "sync_prod_daily_quotes", return_value={"rows": 1, "per_code_rows": {"688825": 1}, "per_code_max_date": {"688825": "2026-12-25"}}),
+                    mock.patch.object(fuyao_prod_sync, "sync_prod_index_quotes", return_value={"rows": 1, "indices": 1, "skipped": [], "per_index_max_date": {"000300.SH": "2026-12-25"}}),
+                    mock.patch.object(fuyao_prod_sync, "sync_prod_valuations", side_effect=_cap_val),
+                ):
+                    rc = fuyao_prod_sync.main(["--pool", str(pool_file), "--db", str(db), "--out-dir", str(root / "out"), "--no-futu", *extra_args])
+                self.assertNotEqual(rc, 0)
+                self.assertEqual(captured[-1][2], exp_flag)
+
+    def test_06_non_trading_day_valuation_align_fail_closed_on_mismatch_or_no_comparable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / "prod.db"
+            conn = init_prod_db(db)
+            dates = ["2026-12-24", "2026-12-25"]
+            _seed_prod_index(conn, "000300.SH", "沪深300", dates)
+            _seed_prod_stock(conn, "688825", "长鑫科技", dates, last_val_date="2026-12-24", price=36.98)
+            _seed_prod_stock(conn, "601225", "陕西煤业", dates, last_val_date="2026-12-24", price=20.00)
+            conn.commit()
+            sat_ts = date_to_ms("2026-12-26") + 10 * 3600 * 1000
+
+            class _MismatchClient:
+                def get(self, path, params=None):
+                    if path == "/api/a-share/valuations/snapshot":
+                        return {"timestamp": sat_ts, "item": [{"thscode": "688825.SH", "pe_ttm": 18.0}, {"thscode": "601225.SH", "pe_ttm": 9.8}]}
+                    if path == "/api/a-share/prices/snapshot":
+                        return {"timestamp": sat_ts, "item": [{"thscode": "688825.SH", "last_price": 36.98}, {"thscode": "601225.SH", "last_price": 20.20}]}  # +1.0% > 0.5%
+                    return {"timestamp": sat_ts, "item": []}
+
+            stats = sync_prod_valuations(
+                conn, _MismatchClient(), ["688825", "601225"],
+                expected_trade_date="2026-12-25", allow_non_trading_snap_align=True,
+            )
+            self.assertEqual(stats["trade_date"], "2026-12-26")
+            self.assertEqual(stats["per_code_dates"], {"688825": "2026-12-26", "601225": "2026-12-26"})
+
+            # Zero comparable symbols (delete quote for expected_trade_date) -> MUST NOT align
+            conn.execute("DELETE FROM fuyao_daily_quote WHERE trade_date='2026-12-25'")
+            conn.execute("DELETE FROM fuyao_valuation_snapshot WHERE trade_date='2026-12-26'")
+            conn.commit()
+
+            class _MatchClient:
+                def get(self, path, params=None):
+                    if path == "/api/a-share/valuations/snapshot":
+                        return {"timestamp": sat_ts, "item": [{"thscode": "688825.SH", "pe_ttm": 18.0}]}
+                    if path == "/api/a-share/prices/snapshot":
+                        return {"timestamp": sat_ts, "item": [{"thscode": "688825.SH", "last_price": 36.98}]}
+                    return {"timestamp": sat_ts, "item": []}
+
+            stats2 = sync_prod_valuations(
+                conn, _MatchClient(), ["688825"],
+                expected_trade_date="2026-12-25", allow_non_trading_snap_align=True,
+            )
+            self.assertEqual(stats2["trade_date"], "2026-12-26")
+            conn.close()
+
+    def test_07_non_trading_day_valuation_align_fail_closed_when_flag_false_or_earlier(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / "prod.db"
+            conn = init_prod_db(db)
+            dates = ["2026-12-24", "2026-12-25"]
+            _seed_prod_index(conn, "000300.SH", "沪深300", dates)
+            _seed_prod_stock(conn, "688825", "长鑫科技", dates, last_val_date="2026-12-24", price=36.98)
+            conn.commit()
+            sat_ts = date_to_ms("2026-12-26") + 10 * 3600 * 1000
+            thu_ts = date_to_ms("2026-12-24") + 15 * 3600 * 1000
+
+            def _make_client(ts):
+                class _C:
+                    def get(self, path, params=None):
+                        if path == "/api/a-share/valuations/snapshot":
+                            return {"timestamp": ts, "item": [{"thscode": "688825.SH", "pe_ttm": 18.0}]}
+                        if path == "/api/a-share/prices/snapshot":
+                            return {"timestamp": ts, "item": [{"thscode": "688825.SH", "last_price": 36.98}]}
+                        return {"timestamp": ts, "item": []}
+                return _C()
+
+            # 1) allow_non_trading_snap_align=False -> MUST keep raw 2026-12-26
+            stats_off = sync_prod_valuations(
+                conn, _make_client(sat_ts), ["688825"],
+                expected_trade_date="2026-12-25", allow_non_trading_snap_align=False,
+            )
+            self.assertEqual(stats_off["trade_date"], "2026-12-26")
+
+            # 2) v_date < expected_trade_date -> MUST keep raw 2026-12-24 even when flag=True
+            stats_old = sync_prod_valuations(
+                conn, _make_client(thu_ts), ["688825"],
+                expected_trade_date="2026-12-25", allow_non_trading_snap_align=True,
+            )
+            self.assertEqual(stats_old["trade_date"], "2026-12-24")
+            self.assertIsNone(
+                conn.execute("SELECT 1 FROM fuyao_valuation_snapshot WHERE code='688825' AND trade_date='2026-12-25'").fetchone()
+            )
+            conn.close()
 
 
 if __name__ == "__main__":

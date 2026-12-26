@@ -184,6 +184,7 @@ def main(argv=None) -> int:
 
                 now_sh = datetime.now(SHANGHAI_TZ)
                 today = now_sh.date()
+                is_trading: bool | None = None
                 if as_of_arg:
                     expected_trade_date = as_of_arg
                 else:
@@ -233,8 +234,15 @@ def main(argv=None) -> int:
                         f"{'，跳过 ' + ','.join(i_stats['skipped']) if i_stats['skipped'] else ''}）"
                     )
 
+                    allow_non_trading_align = (not as_of_arg) and (is_trading is False)
                     with work_conn:
-                        v_stats = sync_prod_valuations(work_conn, client, codes)
+                        v_stats = sync_prod_valuations(
+                            work_conn,
+                            client,
+                            codes,
+                            expected_trade_date=expected_trade_date,
+                            allow_non_trading_snap_align=allow_non_trading_align,
+                        )
                     print(f"[valuations] 写入 {v_stats['rows']} 条 5 维估值快照（{v_stats.get('trade_date')}）")
 
                     with work_conn:
