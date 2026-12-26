@@ -24,9 +24,11 @@ if str(_SRC_DIR) not in sys.path:
 
 from astock.delivery.prod_delivery import (
     DeliveryError,
+    check_key_expiry,
     default_delivery_state_path,
     load_delivery_config,
     load_verified_latest_release,
+    send_alert_email,
     send_release_email,
     sync_release_to_gdrive_dir,
 )
@@ -61,10 +63,55 @@ def main(argv=None) -> int:
     parser.add_argument("--force", action="store_true", help="跳过重复投递保护，强制重新投递")
     parser.add_argument("--dry-run", action="store_true", help="演练校验，不写云盘、不连 SMTP")
     parser.add_argument("--check-config", action="store_true", help="脱敏检查投递配置状态，绝不打印密码")
+    parser.add_argument("--send-alert", action="store_true", help="发送系统异常告警邮件至 ALERT_EMAIL_TO")
+    parser.add_argument("--alert-title", default="[告警] 盘后量化任务异常", help="告警邮件标题")
+    parser.add_argument("--alert-body", default="", help="告警邮件正文")
+    parser.add_argument("--alert-log", type=Path, default=None, help="附带截取日志末尾 40 行")
+    parser.add_argument("--check-key-expiry", action="store_true", help="检查富途 Key 到期倒计时，<=7天发送告警邮件(按日去重)")
     args = parser.parse_args(argv)
 
     try:
         cfg = load_delivery_config(args.env)
+
+        if args.send_alert:
+            body_parts = [args.alert_body.strip()] if args.alert_body.strip() else []
+            if args.alert_log is not None and args.alert_log.is_file():
+                tail_lines = args.alert_log.read_text(encoding="utf-8", errors="replace").splitlines()[-40:]
+                body_parts.append("--- 日志末尾（最多40行） ---\n" + "\n".join(tail_lines))
+            full_body = "\n\n".join(body_parts) or "盘后量化任务执行失败，请检查本机日志。"
+            res_a = send_alert_email(
+                args.alert_title,
+                full_body,
+                cfg,
+                state_path=args.state_file,
+                dry_run=args.dry_run,
+            )
+            print(f"[alert] {res_a['status']} | recipients={res_a.get('recipients')}")
+            return 0
+
+        if args.check_key_expiry:
+            info = check_key_expiry(cfg.get("futu_key_expires_at"))
+            print(f"[key-expiry] status={info['status']} expires_at={info['expires_at']} days_left={info['days_left']}")
+            if info["status"] in ("warning", "expired"):
+                title = f"[提醒] 富途 OpenAPI Key {'已过期' if info['status'] == 'expired' else '即将到期'}"
+                msg = (
+                    f"富途 Key 到期日：{info['expires_at']}\n"
+                    f"剩余天数：{info['days_left']}\n"
+                    "请及时登录富途 OpenAPI 后台续期并更新本地 .env。"
+                )
+                smtp_ready = bool(cfg["smtp_host"] and cfg["smtp_user"] and cfg["smtp_password"] and cfg["alert_to"])
+                if smtp_ready:
+                    res_k = send_alert_email(
+                        title,
+                        msg,
+                        cfg,
+                        dedup_key="futu_key_expiry",
+                        state_path=args.state_file,
+                        dry_run=args.dry_run,
+                    )
+                    print(f"[key-alert] {res_k['status']}")
+            return 0
+
         channels = _parse_only(args.only)
 
         if args.check_config:

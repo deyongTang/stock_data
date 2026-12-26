@@ -328,12 +328,57 @@ def _load_basic_names(market_db_path: Path | None) -> tuple[dict[str, str], list
         conn.close()
 
 
+def _load_etf_basic_snap(etf_market_db_path: Path | None, etf_codes: Sequence[str]) -> tuple[dict[str, str], list[str], dict[str, Any]]:
+    empty_market: dict[str, Any] = {"names": {}, "trading_dates": [], "quotes": {}, "closes_by_code": {}}
+    if etf_market_db_path is None or not etf_market_db_path.is_file() or not etf_codes:
+        return {}, [], empty_market
+    conn = _open_market_readonly(etf_market_db_path)
+    try:
+        names: dict[str, str] = {}
+        try:
+            for r in conn.execute("SELECT code, name FROM etf_basic").fetchall():
+                if r["code"]:
+                    names[str(r["code"]).strip()] = str(r["name"] or r["code"]).strip()
+        except sqlite3.OperationalError:
+            pass
+        quotes: dict[tuple[str, str], dict[str, Any]] = {}
+        closes_by_code: dict[str, dict[str, float]] = {}
+        dates_set: set[str] = set()
+        try:
+            ph = ",".join("?" for _ in etf_codes)
+            rows = conn.execute(
+                f"""
+                SELECT code, trade_date, open, close, high, low, volume_shares, amount_yuan, change
+                FROM etf_daily_quote WHERE code IN ({ph}) AND close > 0 ORDER BY trade_date ASC
+                """,
+                tuple(etf_codes),
+            ).fetchall()
+            for r in rows:
+                c = str(r["code"]).strip()
+                d = str(r["trade_date"])
+                dates_set.add(d)
+                quotes[(c, d)] = dict(r)
+                closes_by_code.setdefault(c, {})[d] = float(r["close"])
+        except sqlite3.OperationalError:
+            pass
+        t_dates = sorted(dates_set)
+        return names, t_dates, {
+            "names": names,
+            "trading_dates": t_dates,
+            "quotes": quotes,
+            "closes_by_code": closes_by_code,
+        }
+    finally:
+        conn.close()
+
+
 def sync_account_profiles(
     *,
     config_path: Path,
     ledger_db_path: Path,
     out_dir: Path,
     market_db_path: Path | None = None,
+    etf_market_db_path: Path | None = None,
     sync_dir: Path | None = None,
     active_pool_path: Path | None = None,
     verify_online: bool = False,
@@ -363,6 +408,12 @@ def sync_account_profiles(
         gd_root = sd
 
     known_names, trading_dates, market_snap = _load_basic_names(market_db_path)
+    etf_pool_codes = list(cfg.get("etf_pool_codes") or [])
+    eff_etf_db = etf_market_db_path if etf_market_db_path is not None else (_project_root() / "var" / "fuyao_etf.db")
+    etf_names, etf_trading_dates, etf_market_snap = _load_etf_basic_snap(eff_etf_db, etf_pool_codes)
+    for ec, em in (cfg.get("etf_meta_by_code") or {}).items():
+        etf_names.setdefault(ec, str(em.get("name") or ec))
+    etf_market_snap["names"] = {**etf_names, **(etf_market_snap.get("names") or {})}
     from .excel_book import export_account_excel, export_leaderboard_excel, read_profile_from_excel
 
     ledger_conn = init_paper_db(ledger_db_path)
@@ -414,12 +465,19 @@ def sync_account_profiles(
 
         for acc in enabled_accounts:
             aid = acc["account_id"]
+            is_etf_acct = acc.get("asset_type") == "etf"
+            acct_base_codes = etf_pool_codes if is_etf_acct else base_codes
+            acct_def_w = (
+                float(acc["max_single_weight_pct"])
+                if acc.get("max_single_weight_pct") is not None
+                else def_w
+            )
             defaults_map = {
                 "initial_cash": float(acc["initial_cash"]),
-                "max_single_weight_pct": def_w,
+                "max_single_weight_pct": acct_def_w,
                 "min_single_weight_pct": min_w,
                 "max_allowed_single_weight_pct": max_w,
-                "base_codes": base_codes,
+                "base_codes": acct_base_codes,
             }
             local_xlsx = out_dir / "accounts" / aid / f"{aid}.xlsx"
             gd_xlsx = (gd_root / "paper_trading" / "accounts" / aid / f"{aid}.xlsx") if gd_root else None
@@ -441,8 +499,8 @@ def sync_account_profiles(
             else:
                 profile_text = render_default_profile(
                     initial_cash=float(acc["initial_cash"]),
-                    max_single_weight_pct=def_w,
-                    base_codes=base_codes,
+                    max_single_weight_pct=acct_def_w,
+                    base_codes=acct_base_codes,
                     min_single_weight_pct=min_w,
                     max_allowed_single_weight_pct=max_w,
                     max_personal_codes=max_personal,
@@ -558,11 +616,12 @@ def sync_account_profiles(
                     else:
                         eff_cash_by_aid[aid] = db_init_cash
 
-            # 确保账户已有锚点（若行情库已有 >= start_date 交易日）
-            if trading_dates:
+            # 确保账户已有锚点（ETF 使用 ETF 交易日，个股使用个股交易日）
+            acct_tdates = etf_trading_dates if is_etf_acct else trading_dates
+            if acct_tdates:
                 anchor_acc = dict(acc)
                 anchor_acc["initial_cash"] = eff_cash_by_aid[aid]
-                _anchor_account_nav(ledger_conn, anchor_acc, trading_dates)
+                _anchor_account_nav(ledger_conn, anchor_acc, acct_tdates)
 
             parsed_by_aid[aid] = parsed
 
@@ -575,6 +634,7 @@ def sync_account_profiles(
 
         for acc in enabled_accounts:
             aid = acc["account_id"]
+            is_etf_acct = acc.get("asset_type") == "etf"
             parsed = parsed_by_aid[aid]
             raw_entries = parsed.get("watchlist_entries")
             if not raw_entries:
@@ -582,6 +642,61 @@ def sync_account_profiles(
                     {"code": c, "user_status": "启用", "remark": remarks_by_aid.get(aid, {}).get(c, "")}
                     for c in parsed["watchlist"]
                 ]
+
+            if is_etf_acct:
+                # ETF 账户使用独立 config/etf_pool.json，绝不污染个股 var/active_watch_pool.json
+                etf_base_set = set(etf_pool_codes)
+                effective_wl = []
+                paused_codes = []
+                sell_only_codes = []
+                meta_entries = []
+                for ent in raw_entries:
+                    ec = str(ent["code"])
+                    u_stat = str(ent.get("user_status") or "启用").strip()
+                    rem_s = str(ent.get("remark") or "").strip()
+                    if u_stat == "暂停":
+                        paused_codes.append(ec)
+                        meta_entries.append({"code": ec, "user_status": u_stat, "sys_status": "已暂停", "remark": rem_s})
+                    elif u_stat == "只卖不买":
+                        sell_only_codes.append(ec)
+                        meta_entries.append({"code": ec, "user_status": u_stat, "sys_status": "只卖不买(ETF池)" if ec in etf_base_set else "只卖不买(非ETF池)", "remark": rem_s})
+                    elif ec in etf_base_set:
+                        effective_wl.append(ec)
+                        meta_entries.append({"code": ec, "user_status": u_stat, "sys_status": "ETF配置池", "remark": rem_s})
+                    else:
+                        parsed["warnings"].append(f"ETF 账户忽略非 ETF 配置池代码 {ec}")
+                        meta_entries.append({"code": ec, "user_status": u_stat, "sys_status": "非ETF池未生效", "remark": rem_s})
+                meta_entries_by_aid[aid] = meta_entries
+                with ledger_conn:
+                    ledger_conn.execute(
+                        """
+                        UPDATE paper_account
+                        SET max_single_weight_pct=?, watchlist_json=?, watchlist_meta_json=?,
+                            profile_warnings_json=?, updated_at=?
+                        WHERE account_id=?
+                        """,
+                        (
+                            parsed["max_single_weight_pct"],
+                            json.dumps(effective_wl, ensure_ascii=False),
+                            json.dumps(meta_entries, ensure_ascii=False),
+                            json.dumps(parsed["warnings"], ensure_ascii=False),
+                            now,
+                            aid,
+                        ),
+                    )
+                account_profiles[aid] = {
+                    "display_name": acc["display_name"],
+                    "asset_type": "etf",
+                    "initial_cash": eff_cash_by_aid[aid],
+                    "max_single_weight_pct": parsed["max_single_weight_pct"],
+                    "effective_watchlist": effective_wl,
+                    "paused_codes": paused_codes,
+                    "sell_only_codes": sell_only_codes,
+                    "personal_extra_count": 0,
+                    "locked": locked_by_aid[aid],
+                    "warnings": list(parsed["warnings"]),
+                }
+                continue
 
             acct_held_codes = {
                 str(r["code"])
@@ -700,14 +815,14 @@ def sync_account_profiles(
                 "warnings": list(parsed["warnings"]),
             }
 
-        # 第三遍：持仓清仓保护（holding_only_codes）
+        # 第三遍：仅对个股账户计算持仓清仓保护（holding_only_codes），绝不混入 ETF 代码！
         holding_counts: dict[str, int] = {}
-        enabled_ids = [a["account_id"] for a in enabled_accounts]
-        if enabled_ids:
-            ph = ",".join("?" for _ in enabled_ids)
+        stock_enabled_ids = [a["account_id"] for a in enabled_accounts if a.get("asset_type") != "etf"]
+        if stock_enabled_ids:
+            ph = ",".join("?" for _ in stock_enabled_ids)
             h_rows = ledger_conn.execute(
                 f"SELECT code, COUNT(DISTINCT account_id) AS cnt FROM paper_position WHERE account_id IN ({ph}) AND shares > 0 GROUP BY code",
-                tuple(enabled_ids),
+                tuple(stock_enabled_ids),
             ).fetchall()
             for r in h_rows:
                 holding_counts[str(r["code"])] = int(r["cnt"])
@@ -757,16 +872,21 @@ def sync_account_profiles(
         holding_only_set = set(holding_only_codes)
         for acc in enabled_accounts:
             aid = acc["account_id"]
+            is_etf_acct = acc.get("asset_type") == "etf"
+            acct_mkt = etf_market_snap if is_etf_acct else market_snap
+            acct_base = etf_pool_codes if is_etf_acct else base_codes
+            acct_ho = set() if is_etf_acct else holding_only_set
+            acct_td = etf_trading_dates[-1] if (is_etf_acct and etf_trading_dates) else excel_target_date
             local_xlsx = out_dir / "accounts" / aid / f"{aid}.xlsx"
             export_account_excel(
                 conn=ledger_conn,
                 account=acc,
                 cfg=cfg,
-                market=market_snap,
-                target_date=excel_target_date,
+                market=acct_mkt,
+                target_date=acct_td,
                 xlsx_path=local_xlsx,
-                base_codes=base_codes,
-                holding_only_codes=holding_only_set,
+                base_codes=acct_base,
+                holding_only_codes=acct_ho,
                 remarks=remarks_by_aid.get(aid),
                 watchlist_entries=meta_entries_by_aid.get(aid),
                 initial_positions_override=init_pos_applied_by_aid.get(aid),
@@ -778,11 +898,11 @@ def sync_account_profiles(
                     conn=ledger_conn,
                     account=acc,
                     cfg=cfg,
-                    market=market_snap,
-                    target_date=excel_target_date,
+                    market=acct_mkt,
+                    target_date=acct_td,
                     xlsx_path=gd_xlsx,
-                    base_codes=base_codes,
-                    holding_only_codes=holding_only_set,
+                    base_codes=acct_base,
+                    holding_only_codes=acct_ho,
                     remarks=remarks_by_aid.get(aid),
                     watchlist_entries=meta_entries_by_aid.get(aid),
                     initial_positions_override=init_pos_applied_by_aid.get(aid),

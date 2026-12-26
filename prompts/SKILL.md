@@ -56,6 +56,7 @@ description: 基于每日盘后 A 股双源权威数据底稿（stock_analysis_r
   "as_of": "YYYY-MM-DD（必须填今日数据底稿的交易日，不要填明天）",
   "track": "A_daily",
   "model": "Gemini",
+  "prompt_version": "v1.0",
   "decisions": [
     {
       "code": "688825",

@@ -14,6 +14,9 @@ from .engine import PaperError, _project_root
 
 _PROMPT_FILES = (
     "SKILL.md",
+    "SKILL_ETF.md",
+    "etf_allocation_prompt.md",
+    "weekly_review_prompt.md",
     "PROMPT_模拟盘通用提示词.md",
     "PARTNER_GUIDE.md",
     "stock_analysis_daily_prompt.md",
@@ -123,8 +126,8 @@ def _render_leaderboard_md(
         "# 多账户 A 股模拟盘总排行榜",
         "",
         f"- **最新结算日**：`{target_date}`",
-        "- **交易制度**：统一前复权日线 OHLC 客观撮合｜严格 T+1｜单股上限 40%｜科创板 200 股起步 / 主板 100 股整倍",
-        "- **税费口径**：佣金万 2.5（最低 ¥5）+ 过户费十万分之 1（双向）+ 卖出印花税万 5",
+        "- **交易制度**：统一前复权日线 OHLC 客观撮合｜个股：T+1、万5卖出印花税；ETF：免印花税、100份整倍、按品种区分T+0/T+1",
+        "- **税费口径**：个股佣金万 2.5（最低 ¥5）+ 过户费十万分之 1（双向）+ 卖出印花税万 5；ETF 仅佣金万 2.5（最低 ¥5）",
         "",
         "| 账户 / 基准 | 赛道 | 最新日期 | 初始资金 | 最新总资产 | 净值 | 累计收益 | 相对沪深300 | 相对等权 | 最大回撤 | 当前仓位 | 成交笔数 | 平仓胜率 | 累计税费 |",
         "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
@@ -498,6 +501,7 @@ def export_paper_reports(
     *,
     sync_dir: Path | None = None,
     active_pool_meta: dict[str, Any] | None = None,
+    etf_market: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """导出本地模拟盘报表，并在配置 sync_dir 时安全镜像至 Google Drive（绝不删除收件箱文件）。"""
     from .excel_book import export_account_excel, export_leaderboard_excel
@@ -556,12 +560,21 @@ def export_paper_reports(
 
     for acc in enabled_accounts:
         aid = acc["account_id"]
+        is_etf_acct = acc.get("asset_type") == "etf"
+        acct_mkt = (etf_market if (is_etf_acct and etf_market) else market)
+        acct_base = (list(cfg.get("etf_pool_codes") or []) if is_etf_acct else list(base_codes)) or list(base_codes)
+        acct_ho = set() if is_etf_acct else holding_only_set
+        acct_def_w = (
+            float(acc["max_single_weight_pct"])
+            if acc.get("max_single_weight_pct") is not None
+            else float(risk_limits["max_single_weight_pct"])
+        )
         acc_dir = out_dir / "accounts" / aid
         inbox_dir = acc_dir / "orders_inbox"
         inbox_dir.mkdir(parents=True, exist_ok=True)
 
         port_md = _render_account_portfolio(
-            conn, acc, cfg, market, target_date, holding_only_codes=holding_only_set
+            conn, acc, cfg, acct_mkt, target_date, holding_only_codes=acct_ho
         )
         _atomic_write_md(acc_dir / "portfolio_latest.md", port_md)
 
@@ -600,10 +613,10 @@ def export_paper_reports(
                 "SELECT code FROM paper_position WHERE account_id=? AND shares > 0 ORDER BY code", (aid,)
             ).fetchall()
         ]
-        ordered_tpl_codes = list(dict.fromkeys([*tpl_codes, *held_codes])) or list(cfg["pool_codes"])
+        ordered_tpl_codes = list(dict.fromkeys([*tpl_codes, *held_codes])) or list(acct_base)
 
         tpl_name = "TEMPLATE_ORDER.json"
-        tpl_text = _build_template_json(cfg, market, target_date, acc["track"], account_codes=ordered_tpl_codes)
+        tpl_text = _build_template_json(cfg, acct_mkt, target_date, acc["track"], account_codes=ordered_tpl_codes)
         tpl_path = inbox_dir / tpl_name
         if not tpl_path.is_file() or tpl_path.read_text(encoding="utf-8") != tpl_text:
             _atomic_write_bytes(tpl_path, tpl_text.encode("utf-8"))
@@ -612,8 +625,8 @@ def export_paper_reports(
         local_profile = acc_dir / PROFILE_FILENAME
         default_profile_text = render_default_profile(
             initial_cash=float(acc["initial_cash"]),
-            max_single_weight_pct=float(risk_limits["max_single_weight_pct"]),
-            base_codes=base_codes,
+            max_single_weight_pct=acct_def_w,
+            base_codes=acct_base,
             min_single_weight_pct=float(risk_limits.get("min_single_weight_pct", 10.0)),
             max_allowed_single_weight_pct=float(risk_limits.get("max_allowed_single_weight_pct", 50.0)),
             max_personal_codes=int(wl_limits.get("max_personal_codes_per_account", 5)),
@@ -628,11 +641,11 @@ def export_paper_reports(
             conn=conn,
             account=acc,
             cfg=cfg,
-            market=market,
+            market=acct_mkt,
             target_date=target_date,
             xlsx_path=local_xlsx,
-            base_codes=base_codes,
-            holding_only_codes=holding_only_set,
+            base_codes=acct_base,
+            holding_only_codes=acct_ho,
         )
 
         written_local.extend([str(acc_dir / "portfolio_latest.md"), str(local_xlsx)])
@@ -651,11 +664,11 @@ def export_paper_reports(
                 conn=conn,
                 account=acc,
                 cfg=cfg,
-                market=market,
+                market=acct_mkt,
                 target_date=target_date,
                 xlsx_path=gd_xlsx,
-                base_codes=base_codes,
-                holding_only_codes=holding_only_set,
+                base_codes=acct_base,
+                holding_only_codes=acct_ho,
             )
 
     prompts_synced: list[str] = []

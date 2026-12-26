@@ -49,6 +49,7 @@ print -r -- "[$(date '+%Y-%m-%d %H:%M:%S')] start fuyao_daily"
 ACTIVE_POOL="var/active_watch_pool.json"
 CORE_POOL="config/watch_pool.json"
 used_pool="$CORE_POOL"
+fail_steps=""
 
 /Users/deyong/miniconda3/bin/python3 -B paper_trade.py --sync-profiles --verify-online --active-pool "$ACTIVE_POOL"
 prof_rc=$?
@@ -70,18 +71,76 @@ if [[ "$rc" -ne 0 && "$used_pool" != "$CORE_POOL" ]]; then
 fi
 
 print -r -- "[$(date '+%Y-%m-%d %H:%M:%S')] end fuyao_daily exit=$rc pool=$used_pool"
+if [[ "$rc" -ne 0 ]]; then
+  fail_steps="${fail_steps}fuyao_prod_sync(exit=$rc) "
+fi
+
+etf_rc=0
+paper_rc=0
+backup_rc=0
+review_rc=0
+deliver_rc=0
+key_rc=0
 if [[ "$rc" -eq 0 ]]; then
+  /Users/deyong/miniconda3/bin/python3 -B etf_prod_sync.py --pool config/etf_pool.json --db var/fuyao_etf.db --out-dir reports/etf --skip-non-trading-day --sync-drive
+  etf_rc=$?
+  print -r -- "[$(date '+%Y-%m-%d %H:%M:%S')] etf_prod_sync exit=$etf_rc"
+  if [[ "$etf_rc" -ne 0 ]]; then
+    fail_steps="${fail_steps}etf_prod_sync(exit=$etf_rc) "
+  fi
+
   today_sh="$(date '+%Y-%m-%d')"
   /Users/deyong/miniconda3/bin/python3 -B paper_trade.py --config config/paper_accounts.json --active-pool "$used_pool" --expected-date "$today_sh"
   paper_rc=$?
   print -r -- "[$(date '+%Y-%m-%d %H:%M:%S')] paper_trade exit=$paper_rc"
+  if [[ "$paper_rc" -ne 0 ]]; then
+    fail_steps="${fail_steps}paper_trade(exit=$paper_rc) "
+  fi
+
+  /Users/deyong/miniconda3/bin/python3 -B paper_trade.py --backup --no-sync
+  backup_rc=$?
+  print -r -- "[$(date '+%Y-%m-%d %H:%M:%S')] paper_backup exit=$backup_rc"
+  if [[ "$backup_rc" -ne 0 ]]; then
+    fail_steps="${fail_steps}paper_backup(exit=$backup_rc) "
+  fi
+
+  /Users/deyong/miniconda3/bin/python3 -B paper_review.py --friday-only
+  review_rc=$?
+  print -r -- "[$(date '+%Y-%m-%d %H:%M:%S')] paper_review exit=$review_rc"
+  if [[ "$review_rc" -ne 0 ]]; then
+    fail_steps="${fail_steps}paper_review(exit=$review_rc) "
+  fi
+
   /Users/deyong/miniconda3/bin/python3 -B deliver_prod_report.py --prod-dir reports/prod --expected-date "$today_sh"
   deliver_rc=$?
   print -r -- "[$(date '+%Y-%m-%d %H:%M:%S')] deliver_prod_report exit=$deliver_rc"
   if [[ "$deliver_rc" -ne 0 ]]; then
+    fail_steps="${fail_steps}deliver_prod_report(exit=$deliver_rc) "
+  fi
+
+  /Users/deyong/miniconda3/bin/python3 -B deliver_prod_report.py --check-key-expiry
+  key_rc=$?
+  print -r -- "[$(date '+%Y-%m-%d %H:%M:%S')] check_key_expiry exit=$key_rc"
+
+  if [[ "$deliver_rc" -ne 0 ]]; then
     rc="$deliver_rc"
   elif [[ "$paper_rc" -ne 0 ]]; then
     rc="$paper_rc"
+  elif [[ "$backup_rc" -ne 0 ]]; then
+    rc="$backup_rc"
+  elif [[ "$review_rc" -ne 0 ]]; then
+    rc="$review_rc"
+  elif [[ "$etf_rc" -ne 0 ]]; then
+    rc="$etf_rc"
   fi
+fi
+
+if [[ "$rc" -ne 0 ]]; then
+  alert_msg="时间：$(date '+%Y-%m-%d %H:%M:%S')
+最终退出码：$rc
+异常环节：${fail_steps:-unknown}
+使用监控池：$used_pool
+请检查 logs/ 下最新日志排查。"
+  /Users/deyong/miniconda3/bin/python3 -B deliver_prod_report.py --send-alert --alert-title "[告警] 盘后量化任务异常 (exit=$rc)" --alert-body "$alert_msg" || true
 fi
 exit "$rc"

@@ -39,6 +39,7 @@ from astock.paper.engine import (
     run_paper_trading,
     submit_order_file,
 )
+from astock.paper.backup import backup_ledger_db, default_paper_backup_dir
 from astock.paper.profiles import (
     default_active_pool_path,
     sync_account_profiles,
@@ -53,7 +54,8 @@ def main(argv=None) -> int:
     root = Path(__file__).resolve().parent
     parser = argparse.ArgumentParser(description="多账户 A 股客观模拟盘引擎（只读扶摇库，独立账本）")
     parser.add_argument("--config", type=Path, default=default_paper_config_path(), help="模拟盘配置文件")
-    parser.add_argument("--market-db", type=Path, default=_default_market_db_path(), help="只读行情库路径")
+    parser.add_argument("--market-db", type=Path, default=_default_market_db_path(), help="只读个股行情库路径")
+    parser.add_argument("--etf-market-db", type=Path, default=root / "var" / "fuyao_etf.db", help="只读 ETF 行情库路径")
     parser.add_argument("--ledger-db", type=Path, default=default_paper_ledger_path(), help="独立模拟盘账本库路径")
     parser.add_argument("--out-dir", type=Path, default=default_paper_out_dir(), help="本地报表与收件箱根目录")
     parser.add_argument("--env", type=Path, default=root / ".env", help=".env 路径（用于读取 GDRIVE_SYNC_DIR）")
@@ -71,6 +73,10 @@ def main(argv=None) -> int:
     parser.add_argument("--expected-date", help="期望最新交易日 YYYY-MM-DD（休市日不匹配则退出码 0 跳过）")
     parser.add_argument("--as-of", help="截止结算交易日 YYYY-MM-DD（可选）")
     parser.add_argument("--dry-run", action="store_true", help="演练模式（内存副本结算，不写正式账本/云盘）")
+    parser.add_argument("--ignore-cutoff", action="store_true", help="管理员紧急补录：显式绕过盘前截单门禁")
+    parser.add_argument("--backup", action="store_true", help="对独立模拟盘账本执行 gzip 在线热备并滚动清理")
+    parser.add_argument("--backup-dir", type=Path, default=None, help="账本备份目录（严禁位于 Google Drive 共享目录下）")
+    parser.add_argument("--keep-days", type=int, default=14, help="账本滚动备份保留份数（默认 14）")
     args = parser.parse_args(argv)
 
     try:
@@ -121,12 +127,41 @@ def main(argv=None) -> int:
             )
             return 0
 
+        if args.backup:
+            b_dir = args.backup_dir
+            if b_dir is None:
+                raw_bd = (os.environ.get("PAPER_BACKUP_DIR") or "").strip()
+                if not raw_bd:
+                    raw_bd = _parse_env_file(args.env).get("PAPER_BACKUP_DIR", "").strip()
+                b_dir = Path(raw_bd) if raw_bd else default_paper_backup_dir()
+            # 校验安全围栏时总是检查 GDRIVE_SYNC_DIR（即便传了 --no-sync 也不允许误备进云盘共享目录）
+            gd_check = eff_sync_dir
+            if gd_check is None:
+                raw_gd = (os.environ.get("GDRIVE_SYNC_DIR") or "").strip()
+                if not raw_gd:
+                    raw_gd = _parse_env_file(args.env).get("GDRIVE_SYNC_DIR", "").strip()
+                gd_check = Path(raw_gd) if raw_gd else None
+            bk_res = backup_ledger_db(
+                args.ledger_db,
+                backup_dir=b_dir,
+                keep_days=args.keep_days,
+                sync_dir=gd_check,
+                target_date=args.as_of,
+            )
+            print(
+                f"[backup=ok] {bk_res['backup_path']} | raw={bk_res['raw_bytes']}B "
+                f"gz={bk_res['gz_bytes']}B | kept={bk_res['kept']} pruned={len(bk_res['pruned'])}"
+            )
+            if not args.settle and not args.init and not args.sync_profiles:
+                return 0
+
         if args.sync_profiles:
             prof_res = sync_account_profiles(
                 config_path=args.config,
                 ledger_db_path=args.ledger_db,
                 out_dir=args.out_dir,
                 market_db_path=args.market_db,
+                etf_market_db_path=args.etf_market_db,
                 sync_dir=eff_sync_dir,
                 active_pool_path=args.active_pool,
                 verify_online=args.verify_online,
@@ -152,11 +187,13 @@ def main(argv=None) -> int:
             out_dir=args.out_dir,
             sync_dir=eff_sync_dir,
             active_pool_path=eff_active_pool,
+            etf_market_db_path=args.etf_market_db,
             as_of=args.as_of,
             expected_date=args.expected_date,
             init_only=init_only,
             dry_run=args.dry_run,
             export_reports=not args.dry_run,
+            ignore_cutoff=args.ignore_cutoff,
         )
         if res["status"] == "skipped_non_trading_day":
             print(

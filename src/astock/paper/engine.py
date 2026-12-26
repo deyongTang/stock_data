@@ -169,13 +169,59 @@ def load_paper_config(config_path: str | Path | None = None) -> dict[str, Any]:
         "transfer_fee_rate": float(fee_raw.get("transfer_fee_rate", 0.00001)),
     }
 
+    etf_fee_raw = raw.get("etf_fee_rules") or {}
+    etf_fee_rules = {
+        "commission_rate": float(etf_fee_raw.get("commission_rate", 0.00025)),
+        "min_commission": float(etf_fee_raw.get("min_commission", 5.0)),
+        "sell_stamp_duty_rate": float(etf_fee_raw.get("sell_stamp_duty_rate", 0.0)),
+        "transfer_fee_rate": float(etf_fee_raw.get("transfer_fee_rate", 0.0)),
+    }
+
+    etf_pool_codes: list[str] = []
+    etf_meta_by_code: dict[str, dict[str, Any]] = {}
+    balanced_benchmark_weights: dict[str, float] = {}
+    etf_pool_path_str: str | None = None
+    etf_pool_rel = str(raw.get("etf_pool_config") or "").strip()
+    if etf_pool_rel:
+        etf_pool_file = Path(etf_pool_rel)
+        if not etf_pool_file.is_absolute():
+            cand_etf = cfg_file.resolve().parent.parent / etf_pool_rel
+            etf_pool_file = cand_etf if cand_etf.is_file() else (_project_root() / etf_pool_rel)
+        if etf_pool_file.is_file():
+            etf_pool_path_str = str(etf_pool_file)
+            etf_raw = json.loads(etf_pool_file.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
+            for item in etf_raw.get("etfs") or []:
+                if not isinstance(item, dict) or not item.get("code"):
+                    continue
+                ec = _normalize_code(str(item["code"]))
+                if ec not in etf_meta_by_code:
+                    etf_pool_codes.append(ec)
+                    etf_meta_by_code[ec] = {
+                        "code": ec,
+                        "name": str(item.get("name") or ec).strip(),
+                        "asset_class": str(item.get("asset_class") or "").strip(),
+                        "t_plus": int(item.get("t_plus", 1)),
+                        "limit_pct": float(item.get("limit_pct", 10.0)),
+                        "is_qdii": bool(item.get("is_qdii", False)),
+                    }
+            for k, v in (etf_raw.get("balanced_benchmark_weights") or {}).items():
+                balanced_benchmark_weights[_normalize_code(str(k))] = float(v)
+
     risk_raw = raw.get("risk_limits") or {}
+    cutoff_raw = str(risk_raw.get("order_cutoff_time") or "09:25").strip()
+    if len(cutoff_raw) != 5 or cutoff_raw[2] != ":" or not (cutoff_raw[:2].isdigit() and cutoff_raw[3:].isdigit()):
+        raise PaperError(f"非法 order_cutoff_time：{cutoff_raw!r}（需 HH:MM）")
+    hh_i, mm_i = int(cutoff_raw[:2]), int(cutoff_raw[3:])
+    if not (0 <= hh_i <= 23 and 0 <= mm_i <= 59):
+        raise PaperError(f"非法 order_cutoff_time：{cutoff_raw!r}（需 00:00~23:59）")
     risk_limits = {
         "max_single_weight_pct": float(risk_raw.get("max_single_weight_pct", 40.0)),
         "min_single_weight_pct": float(risk_raw.get("min_single_weight_pct", 10.0)),
         "max_allowed_single_weight_pct": float(risk_raw.get("max_allowed_single_weight_pct", 50.0)),
         "enforce_t_plus_1": bool(risk_raw.get("enforce_t_plus_1", True)),
         "auto_stop_loss": bool(risk_raw.get("auto_stop_loss", True)),
+        "enforce_order_cutoff": bool(risk_raw.get("enforce_order_cutoff", False)),
+        "order_cutoff_time": cutoff_raw,
     }
 
     wl_raw = raw.get("watchlist_limits") or {}
@@ -200,11 +246,18 @@ def load_paper_config(config_path: str | Path | None = None) -> dict[str, Any]:
         initial_cash = float(acc.get("initial_cash", default_cash))
         if not math.isfinite(initial_cash) or initial_cash <= 0:
             raise PaperError(f"账户 {aid} initial_cash 必须为正有限数")
+        acct_max_w = (
+            float(acc["max_single_weight_pct"])
+            if acc.get("max_single_weight_pct") is not None
+            else None
+        )
         accounts.append({
             "account_id": aid,
             "display_name": str(acc.get("display_name") or aid).strip(),
             "owner": str(acc.get("owner") or aid).strip(),
             "track": str(acc.get("track") or "A_daily").strip(),
+            "asset_type": str(acc.get("asset_type") or "stock").strip().lower(),
+            "max_single_weight_pct": acct_max_w,
             "initial_cash": initial_cash,
             "start_date": start_date,
             "enabled": bool(acc.get("enabled", True)),
@@ -232,7 +285,12 @@ def load_paper_config(config_path: str | Path | None = None) -> dict[str, Any]:
         "schema_version": int(raw.get("schema_version", 1)),
         "pool_path": str(pool_file),
         "pool_codes": watch_codes,
+        "etf_pool_path": etf_pool_path_str,
+        "etf_pool_codes": etf_pool_codes,
+        "etf_meta_by_code": etf_meta_by_code,
+        "balanced_benchmark_weights": balanced_benchmark_weights,
         "fee_rules": fee_rules,
+        "etf_fee_rules": etf_fee_rules,
         "risk_limits": risk_limits,
         "watchlist_limits": watchlist_limits,
         "accounts": accounts,
@@ -272,6 +330,8 @@ def init_paper_db(db_path: Path, schema_path: Path | None = None) -> sqlite3.Con
     _ensure_column(conn, "paper_account", "watchlist_meta_json", "TEXT")
     _ensure_column(conn, "paper_account", "profile_warnings_json", "TEXT")
     _ensure_column(conn, "paper_account", "initial_positions_cost", "REAL DEFAULT 0.0")
+    _ensure_column(conn, "paper_order_batch", "submitted_at", "TEXT")
+    _ensure_column(conn, "paper_order_batch", "prompt_version", "TEXT")
     return conn
 
 
@@ -440,6 +500,7 @@ def parse_order_document(
         "as_of": as_of,
         "track": str(data.get("track") or "").strip() or None,
         "model": str(data.get("model") or "").strip() or None,
+        "prompt_version": str(data.get("prompt_version") or "").strip() or None,
         "decisions": decisions,
     }
 
@@ -566,11 +627,13 @@ def _ingest_account_inbox(
                 stats["errors"] += 1
                 continue
 
+            submitted_at = datetime.fromtimestamp(fpath.stat().st_mtime, tz=SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M:%S")
             bucket = candidates_by_asof.setdefault(parsed["as_of"], {})
             if file_sha not in bucket:
                 bucket[file_sha] = {
                     "source_file": fpath.name,
                     "file_sha256": file_sha,
+                    "submitted_at": submitted_at,
                     "parsed": parsed,
                 }
 
@@ -619,6 +682,8 @@ def _ingest_account_inbox(
         parsed = cand["parsed"]
         file_sha = cand["file_sha256"]
         source_file = cand["source_file"]
+        submitted_at = cand["submitted_at"]
+        prompt_ver = parsed.get("prompt_version")
 
         # 迟到补录防护（早于账户已结算最新日，禁止事后补录未来函数单）
         if existing is None and last_settled is not None and as_of < last_settled:
@@ -626,17 +691,19 @@ def _ingest_account_inbox(
                 cur = conn.execute(
                     """
                     INSERT INTO paper_order_batch (
-                        account_id, as_of, track, model, source_file, file_sha256,
-                        status, message, ingested_at, settled_date
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'rejected_late', ?, ?, NULL)
+                        account_id, as_of, track, model, prompt_version, source_file, file_sha256,
+                        submitted_at, status, message, ingested_at, settled_date
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'rejected_late', ?, ?, NULL)
                     """,
                     (
                         aid,
                         as_of,
                         parsed.get("track") or account["track"],
                         parsed.get("model"),
+                        prompt_ver,
                         source_file,
                         file_sha,
+                        submitted_at,
                         f"指令日 {as_of} 早于账户最新结算日 {last_settled}，拒绝事后补录",
                         now,
                     ),
@@ -662,14 +729,17 @@ def _ingest_account_inbox(
                     conn.execute(
                         """
                         UPDATE paper_order_batch
-                        SET track=?, model=?, source_file=?, file_sha256=?, message=?, ingested_at=?
+                        SET track=?, model=?, prompt_version=?, source_file=?, file_sha256=?,
+                            submitted_at=?, message=?, ingested_at=?
                         WHERE batch_id=?
                         """,
                         (
                             parsed.get("track") or account["track"],
                             parsed.get("model"),
+                            prompt_ver,
                             source_file,
                             file_sha,
+                            submitted_at,
                             "updated_pending",
                             now,
                             existing["batch_id"],
@@ -683,17 +753,19 @@ def _ingest_account_inbox(
             cur = conn.execute(
                 """
                 INSERT INTO paper_order_batch (
-                    account_id, as_of, track, model, source_file, file_sha256,
-                    status, message, ingested_at, settled_date
-                ) VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL)
+                    account_id, as_of, track, model, prompt_version, source_file, file_sha256,
+                    submitted_at, status, message, ingested_at, settled_date
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL)
                 """,
                 (
                     aid,
                     as_of,
                     parsed.get("track") or account["track"],
                     parsed.get("model"),
+                    prompt_ver,
                     source_file,
                     file_sha,
+                    submitted_at,
                     now,
                 ),
             )
@@ -703,8 +775,14 @@ def _ingest_account_inbox(
     return stats
 
 
-def _lot_rules(code: str) -> tuple[int, int]:
-    """返回 (最小买入股数, 股数步长)：科创板 200/1，其余 A 股 100/100。"""
+def _is_weekly_track(track: str | None) -> bool:
+    return (track or "") in ("B_weekly", "C_etf_weekly")
+
+
+def _lot_rules(code: str, *, is_etf: bool = False) -> tuple[int, int]:
+    """返回 (最小买入股数/份数, 步长)：ETF 统一 100/100（含 588000）；科创板个股 200/1；其余 A 股 100/100。"""
+    if is_etf:
+        return 100, 100
     if code.startswith("688"):
         return 200, 1
     return 100, 100
@@ -722,7 +800,9 @@ def _round_down_step(shares: int, step: int) -> int:
     return (shares // step) * step
 
 
-def _limit_ratio(code: str, name: str) -> float:
+def _limit_ratio(code: str, name: str, *, etf_limit_pct: float | None = None) -> float:
+    if etf_limit_pct is not None:
+        return float(etf_limit_pct) / 100.0
     if "ST" in (name or "").upper():
         return 0.05
     if code.startswith(("688", "300", "301")):
@@ -732,9 +812,12 @@ def _limit_ratio(code: str, name: str) -> float:
     return 0.10
 
 
-def _price_limits(prev_close: float, code: str, name: str) -> tuple[float, float]:
-    ratio = _limit_ratio(code, name)
-    return round(prev_close * (1.0 + ratio), 2), round(prev_close * (1.0 - ratio), 2)
+def _price_limits(
+    prev_close: float, code: str, name: str, *, etf_limit_pct: float | None = None
+) -> tuple[float, float]:
+    ratio = _limit_ratio(code, name, etf_limit_pct=etf_limit_pct)
+    digits = 3 if etf_limit_pct is not None else 2
+    return round(prev_close * (1.0 + ratio), digits), round(prev_close * (1.0 - ratio), digits)
 
 
 def _calc_buy_fees(gross: float, fee_rules: dict[str, float]) -> tuple[float, float, float, float]:
@@ -831,12 +914,34 @@ def _load_market_snapshot(
             if last_px is not None:
                 closes_by_code[c][d] = last_px
 
+    corp_actions: dict[tuple[str, str], dict[str, float]] = {}
+    try:
+        ca_rows = market_conn.execute(
+            f"""
+            SELECT code, ex_date, dividend_per_share, per_share_bonus
+            FROM fuyao_corporate_action
+            WHERE code IN ({placeholders})
+            """,
+            tuple(pool_codes),
+        ).fetchall()
+        for r in ca_rows:
+            dps = float(r["dividend_per_share"] or 0.0)
+            bonus = float(r["per_share_bonus"] or 0.0)
+            if dps > 0 or bonus > 0:
+                corp_actions[(str(r["code"]), str(r["ex_date"]))] = {
+                    "dividend_per_share": max(0.0, dps),
+                    "per_share_bonus": max(0.0, bonus),
+                }
+    except sqlite3.OperationalError:
+        pass
+
     return {
         "names": names,
         "trading_dates": trading_dates,
         "quotes": quotes,
         "closes_by_code": closes_by_code,
         "index_closes": index_closes,
+        "corp_actions": corp_actions,
     }
 
 
@@ -877,6 +982,107 @@ def _load_active_pool_meta(
     }
 
 
+def _load_etf_market_snapshot(
+    etf_conn: sqlite3.Connection,
+    etf_codes: Sequence[str],
+    target_date: str | None = None,
+) -> dict[str, Any]:
+    names: dict[str, str] = {}
+    etf_meta: dict[str, dict[str, Any]] = {}
+    if not etf_codes:
+        return {"names": names, "trading_dates": [], "quotes": {}, "closes_by_code": {}, "index_closes": {}, "etf_meta": etf_meta}
+
+    for code in etf_codes:
+        row = etf_conn.execute(
+            "SELECT code, name, t_plus, limit_pct, asset_class, is_qdii FROM etf_basic WHERE code=?",
+            (code,),
+        ).fetchone()
+        if row:
+            names[code] = str(row["name"] or code)
+            etf_meta[code] = {
+                "code": code,
+                "name": names[code],
+                "t_plus": int(row["t_plus"] if row["t_plus"] is not None else 1),
+                "limit_pct": float(row["limit_pct"] if row["limit_pct"] is not None else 10.0),
+                "asset_class": str(row["asset_class"] or ""),
+                "is_qdii": bool(row["is_qdii"]),
+            }
+        else:
+            names[code] = code
+
+    quotes: dict[tuple[str, str], dict[str, Any]] = {}
+    all_dates_set: set[str] = set()
+    ph = ",".join("?" for _ in etf_codes)
+    if target_date:
+        q_rows = etf_conn.execute(
+            f"""
+            SELECT code, trade_date, open, close, high, low, volume_shares, amount_yuan, change
+            FROM etf_daily_quote
+            WHERE code IN ({ph}) AND trade_date <= ?
+              AND open > 0 AND high > 0 AND low > 0 AND close > 0
+            ORDER BY trade_date ASC
+            """,
+            (*etf_codes, target_date),
+        ).fetchall()
+    else:
+        q_rows = etf_conn.execute(
+            f"""
+            SELECT code, trade_date, open, close, high, low, volume_shares, amount_yuan, change
+            FROM etf_daily_quote
+            WHERE code IN ({ph})
+              AND open > 0 AND high > 0 AND low > 0 AND close > 0
+            ORDER BY trade_date ASC
+            """,
+            tuple(etf_codes),
+        ).fetchall()
+    for r in q_rows:
+        d = str(r["trade_date"])
+        c = str(r["code"])
+        all_dates_set.add(d)
+        quotes[(c, d)] = dict(r)
+
+    trading_dates = sorted(all_dates_set)
+    closes_by_code: dict[str, dict[str, float]] = {c: {} for c in etf_codes}
+    for c in etf_codes:
+        last_px: float | None = None
+        for d in trading_dates:
+            bar = quotes.get((c, d))
+            if bar is not None:
+                last_px = float(bar["close"])
+            if last_px is not None:
+                closes_by_code[c][d] = last_px
+
+    corp_actions: dict[tuple[str, str], dict[str, float]] = {}
+    try:
+        ca_rows = etf_conn.execute(
+            f"""
+            SELECT code, ex_date, dividend_per_share
+            FROM etf_dividend
+            WHERE code IN ({ph})
+            """,
+            tuple(etf_codes),
+        ).fetchall()
+        for r in ca_rows:
+            dps = float(r["dividend_per_share"] or 0.0)
+            if dps > 0:
+                corp_actions[(str(r["code"]), str(r["ex_date"]))] = {
+                    "dividend_per_share": dps,
+                    "per_share_bonus": 0.0,
+                }
+    except sqlite3.OperationalError:
+        pass
+
+    return {
+        "names": names,
+        "trading_dates": trading_dates,
+        "quotes": quotes,
+        "closes_by_code": closes_by_code,
+        "index_closes": {},
+        "etf_meta": etf_meta,
+        "corp_actions": corp_actions,
+    }
+
+
 def _update_benchmarks(
     conn: sqlite3.Connection,
     cfg: dict[str, Any],
@@ -884,6 +1090,7 @@ def _update_benchmarks(
     target_date: str,
     *,
     active_equal_codes: Sequence[str] | None = None,
+    etf_market: dict[str, Any] | None = None,
 ) -> None:
     enabled_accounts = [a for a in cfg["accounts"] if a["enabled"]]
     if not enabled_accounts or not market["trading_dates"]:
@@ -954,6 +1161,69 @@ def _update_benchmarks(
                     )
                     prev_date = d
                     prev_nav = nav
+            elif b_type == "etf_weighted" and etf_market and etf_market.get("trading_dates"):
+                weights = cfg.get("balanced_benchmark_weights") or {}
+                if not weights:
+                    continue
+                etf_dates = [d for d in etf_market["trading_dates"] if earliest_start <= d <= target_date]
+                if not etf_dates:
+                    continue
+                e_base_date = etf_dates[0]
+                existing_rows = conn.execute(
+                    "SELECT trade_date, nav, max_drawdown_pct FROM paper_benchmark_nav WHERE benchmark_id=? ORDER BY trade_date ASC",
+                    (bid,),
+                ).fetchall()
+                if existing_rows:
+                    prev_date = str(existing_rows[-1]["trade_date"])
+                    prev_nav = float(existing_rows[-1]["nav"])
+                    peak_nav = max(float(r["nav"]) for r in existing_rows)
+                    max_dd = min(float(r["max_drawdown_pct"]) for r in existing_rows)
+                    new_dates = [d for d in etf_dates if d > prev_date]
+                else:
+                    prev_date = e_base_date
+                    prev_nav = 1.0
+                    peak_nav = 1.0
+                    max_dd = 0.0
+                    conn.execute(
+                        """
+                        INSERT INTO paper_benchmark_nav (
+                            benchmark_id, trade_date, display_name, bench_type,
+                            close_value, nav, daily_return_pct, cum_return_pct, max_drawdown_pct
+                        ) VALUES (?, ?, ?, ?, ?, 1.0, 0.0, 0.0, 0.0)
+                        ON CONFLICT(benchmark_id, trade_date) DO NOTHING
+                        """,
+                        (bid, e_base_date, b_name, b_type, round(float(b["initial_cash"]), 2)),
+                    )
+                    new_dates = [d for d in etf_dates if d > e_base_date]
+
+                for d in new_dates:
+                    w_sum = 0.0
+                    r_sum = 0.0
+                    for c, w in weights.items():
+                        px_prev = etf_market["closes_by_code"].get(c, {}).get(prev_date)
+                        px_cur = etf_market["closes_by_code"].get(c, {}).get(d)
+                        if px_prev is not None and px_prev > 0 and px_cur is not None and px_cur > 0 and w > 0:
+                            r_sum += w * (px_cur / px_prev)
+                            w_sum += w
+                    day_ratio = (r_sum / w_sum) if w_sum > 0 else 1.0
+                    nav = prev_nav * day_ratio
+                    daily_ret = (day_ratio - 1.0) * 100.0
+                    cum_ret = (nav - 1.0) * 100.0
+                    peak_nav = max(peak_nav, nav)
+                    dd = (nav / peak_nav - 1.0) * 100.0 if peak_nav > 0 else 0.0
+                    max_dd = min(max_dd, dd)
+                    conn.execute(
+                        """
+                        INSERT INTO paper_benchmark_nav (
+                            benchmark_id, trade_date, display_name, bench_type,
+                            close_value, nav, daily_return_pct, cum_return_pct, max_drawdown_pct
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(benchmark_id, trade_date) DO NOTHING
+                        """,
+                        (bid, d, b_name, b_type, round(nav * b["initial_cash"], 2), round(nav, 6), round(daily_ret, 4), round(cum_ret, 4), round(max_dd, 4)),
+                    )
+                    prev_date = d
+                    prev_nav = nav
             elif b_type == "index" and b.get("thscode"):
                 ths = b["thscode"]
                 base_close = market["index_closes"].get((ths, base_date))
@@ -992,6 +1262,69 @@ def _update_benchmarks(
                         (bid, d, b_name, b_type, round(last_close, 4), round(nav, 6), round(daily_ret, 4), round(cum_ret, 4), round(max_dd, 4)),
                     )
                     prev_nav = nav
+            elif b_type == "etf_weighted" and etf_market and etf_market.get("trading_dates"):
+                weights = cfg.get("balanced_benchmark_weights") or {}
+                if not weights:
+                    continue
+                etf_dates = [d for d in etf_market["trading_dates"] if earliest_start <= d <= target_date]
+                if not etf_dates:
+                    continue
+                e_base_date = etf_dates[0]
+                existing_rows = conn.execute(
+                    "SELECT trade_date, nav, max_drawdown_pct FROM paper_benchmark_nav WHERE benchmark_id=? ORDER BY trade_date ASC",
+                    (bid,),
+                ).fetchall()
+                if existing_rows:
+                    prev_date = str(existing_rows[-1]["trade_date"])
+                    prev_nav = float(existing_rows[-1]["nav"])
+                    peak_nav = max(float(r["nav"]) for r in existing_rows)
+                    max_dd = min(float(r["max_drawdown_pct"]) for r in existing_rows)
+                    new_dates = [d for d in etf_dates if d > prev_date]
+                else:
+                    prev_date = e_base_date
+                    prev_nav = 1.0
+                    peak_nav = 1.0
+                    max_dd = 0.0
+                    conn.execute(
+                        """
+                        INSERT INTO paper_benchmark_nav (
+                            benchmark_id, trade_date, display_name, bench_type,
+                            close_value, nav, daily_return_pct, cum_return_pct, max_drawdown_pct
+                        ) VALUES (?, ?, ?, ?, ?, 1.0, 0.0, 0.0, 0.0)
+                        ON CONFLICT(benchmark_id, trade_date) DO NOTHING
+                        """,
+                        (bid, e_base_date, b_name, b_type, round(float(b["initial_cash"]), 2)),
+                    )
+                    new_dates = [d for d in etf_dates if d > e_base_date]
+
+                for d in new_dates:
+                    w_sum = 0.0
+                    r_sum = 0.0
+                    for c, w in weights.items():
+                        px_prev = etf_market["closes_by_code"].get(c, {}).get(prev_date)
+                        px_cur = etf_market["closes_by_code"].get(c, {}).get(d)
+                        if px_prev is not None and px_prev > 0 and px_cur is not None and px_cur > 0 and w > 0:
+                            r_sum += w * (px_cur / px_prev)
+                            w_sum += w
+                    day_ratio = (r_sum / w_sum) if w_sum > 0 else 1.0
+                    nav = prev_nav * day_ratio
+                    daily_ret = (day_ratio - 1.0) * 100.0
+                    cum_ret = (nav - 1.0) * 100.0
+                    peak_nav = max(peak_nav, nav)
+                    dd = (nav / peak_nav - 1.0) * 100.0 if peak_nav > 0 else 0.0
+                    max_dd = min(max_dd, dd)
+                    conn.execute(
+                        """
+                        INSERT INTO paper_benchmark_nav (
+                            benchmark_id, trade_date, display_name, bench_type,
+                            close_value, nav, daily_return_pct, cum_return_pct, max_drawdown_pct
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(benchmark_id, trade_date) DO NOTHING
+                        """,
+                        (bid, d, b_name, b_type, round(nav * b["initial_cash"], 2), round(nav, 6), round(daily_ret, 4), round(cum_ret, 4), round(max_dd, 4)),
+                    )
+                    prev_date = d
+                    prev_nav = nav
 
 
 def _settle_account_day(
@@ -1008,6 +1341,9 @@ def _settle_account_day(
     paused_codes: set[str] | None = None,
     sell_only_codes: set[str] | None = None,
     account_max_weight_pct: float | None = None,
+    is_etf: bool = False,
+    etf_meta_by_code: dict[str, dict[str, Any]] | None = None,
+    ignore_cutoff: bool = False,
 ) -> dict[str, Any]:
     """在单事务内完成某账户在单个交易日 D 的 T+1 解锁、撮合、账本更新与净值快照。"""
     aid = account["account_id"]
@@ -1022,6 +1358,7 @@ def _settle_account_day(
     holding_only_set = set(holding_only_codes or ())
     paused_set = set(paused_codes or ())
     sell_only_set = set(sell_only_codes or ())
+    etf_meta = etf_meta_by_code or {}
     names = market["names"]
     quotes = market["quotes"]
     closes_by_code = market["closes_by_code"]
@@ -1048,6 +1385,92 @@ def _settle_account_day(
         ).fetchall()
         positions: dict[str, dict[str, Any]] = {r["code"]: dict(r) for r in pos_rows}
 
+        # 1b. 盘前除权除息 / 现金分红与送转股入账（严格幂等，严守复式记账恒等式）
+        corp_actions = market.get("corp_actions") or {}
+        for c in sorted(positions.keys()):
+            pos = positions[c]
+            sh_before = int(pos["shares"])
+            if sh_before <= 0:
+                continue
+            ca = corp_actions.get((c, trade_date))
+            if not ca:
+                continue
+            dps = float(ca.get("dividend_per_share") or 0.0)
+            per_bonus = float(ca.get("per_share_bonus") or 0.0)
+            if dps <= 0 and per_bonus <= 0:
+                continue
+            already = conn.execute(
+                "SELECT 1 FROM paper_corp_action_event WHERE account_id=? AND code=? AND ex_date=?",
+                (aid, c, trade_date),
+            ).fetchone()
+            if already is not None:
+                continue
+
+            stock_name = names.get(c) or pos["name"] or c
+            old_avg = float(pos["avg_cost"])
+            old_sellable = int(pos["sellable_shares"])
+            cash_div = round(sh_before * dps, 2) if dps > 0 else 0.0
+            bonus_sh = int(math.floor(sh_before * per_bonus)) if per_bonus > 0 else 0
+            new_sh = sh_before + bonus_sh
+            new_sellable = old_sellable + bonus_sh
+            # 送转股按股数摊薄总成本；现金分红记入 realized_pnl，严禁再从 avg_cost 扣除以免双重计入！
+            new_avg = (sh_before * old_avg / float(new_sh)) if (bonus_sh > 0 and new_sh > 0) else old_avg
+
+            if cash_div > 0:
+                cash = round(cash + cash_div, 2)
+                conn.execute(
+                    """
+                    INSERT INTO paper_trade (
+                        event_id, account_id, trade_date, as_of, code, name, side, action,
+                        shares, price, gross_amount, commission, stamp_duty, transfer_fee, total_fee,
+                        net_cash_delta, avg_cost_before, avg_cost_after, realized_pnl, thesis, created_at
+                    ) VALUES (NULL, ?, ?, ?, ?, ?, 'DIVIDEND', '除息分红', 0, ?, ?, 0.0, 0.0, 0.0, 0.0, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        aid, trade_date, trade_date, c, stock_name,
+                        round(dps, 4), cash_div, cash_div,
+                        round(old_avg, 6), round(old_avg, 6), cash_div,
+                        f"除息日 {trade_date} 派现 ¥{dps:.4f}/股", now,
+                    ),
+                )
+            if bonus_sh > 0:
+                conn.execute(
+                    """
+                    INSERT INTO paper_trade (
+                        event_id, account_id, trade_date, as_of, code, name, side, action,
+                        shares, price, gross_amount, commission, stamp_duty, transfer_fee, total_fee,
+                        net_cash_delta, avg_cost_before, avg_cost_after, realized_pnl, thesis, created_at
+                    ) VALUES (NULL, ?, ?, ?, ?, ?, 'BONUS', '送转股', ?, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, ?, ?, 0.0, ?, ?)
+                    """,
+                    (
+                        aid, trade_date, trade_date, c, stock_name,
+                        bonus_sh, round(old_avg, 6), round(new_avg, 6),
+                        f"除权日 {trade_date} 每股送转 {per_bonus:.4f} 股", now,
+                    ),
+                )
+                pos["shares"] = new_sh
+                pos["sellable_shares"] = new_sellable
+                pos["avg_cost"] = new_avg
+                conn.execute(
+                    "UPDATE paper_position SET shares=?, sellable_shares=?, avg_cost=?, updated_at=? WHERE account_id=? AND code=?",
+                    (new_sh, new_sellable, round(new_avg, 6), now, aid, c),
+                )
+
+            conn.execute(
+                """
+                INSERT INTO paper_corp_action_event (
+                    account_id, ex_date, code, name, shares_before,
+                    dividend_per_share, per_share_bonus, cash_dividend_yuan, bonus_shares,
+                    avg_cost_before, avg_cost_after, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    aid, trade_date, c, stock_name, sh_before,
+                    dps, per_bonus, cash_div, bonus_sh,
+                    round(old_avg, 6), round(new_avg, 6), now,
+                ),
+            )
+
         # 计算盘前 prev_close 与总资产
         def _get_prev_close(c: str) -> float | None:
             if prev_trade_date:
@@ -1072,11 +1495,15 @@ def _settle_account_day(
                     pre_open_mv += pos["shares"] * pc
         pre_open_equity = cash + pre_open_mv
 
-        # 2. 筛选当日生效待执行批次 & 清理过期批次（严防未来函数）
+        # 2. 筛选当日生效待执行批次 & 盘前截单门禁 & 清理过期批次（严防未来函数）
         pending_batches = conn.execute(
-            "SELECT batch_id, as_of, track FROM paper_order_batch WHERE account_id=? AND status='pending' ORDER BY as_of ASC",
+            "SELECT batch_id, as_of, track, submitted_at FROM paper_order_batch WHERE account_id=? AND status='pending' ORDER BY as_of ASC",
             (aid,),
         ).fetchall()
+
+        enforce_cutoff = bool(risk_limits.get("enforce_order_cutoff", False)) and (not ignore_cutoff)
+        cutoff_hhmm = str(risk_limits.get("order_cutoff_time") or "09:25")
+        cutoff_str = f"{trade_date} {cutoff_hhmm}:00"
 
         active_batch_ids: list[int] = []
         ev_track_map: dict[int, str] = {}
@@ -1084,15 +1511,19 @@ def _settle_account_day(
             b_id = pb["batch_id"]
             b_asof = pb["as_of"]
             track = pb["track"] or account["track"]
+            sub_at = str(pb["submitted_at"] or "").strip()
             if b_asof >= trade_date:
                 # 当日或未来盘后指令绝不能在当日撮合
                 continue
-            if track == "B_weekly":
+            if _is_weekly_track(track):
                 # 寻找 <= b_asof 的最近交易日索引
                 ref_idx = max((i for d, i in td_index.items() if d <= b_asof), default=-1)
                 if ref_idx >= 0 and (cur_idx - ref_idx) <= 5:
+                    if enforce_cutoff and sub_at and sub_at > cutoff_str:
+                        # 周频指令晚于当日盘前截单线：当日不撮合，顺延至下一交易日
+                        continue
                     active_batch_ids.append(b_id)
-                    ev_track_map[b_id] = "B_weekly"
+                    ev_track_map[b_id] = track
                 else:
                     conn.execute(
                         "UPDATE paper_order_batch SET status='expired', message=?, settled_date=? WHERE batch_id=?",
@@ -1106,6 +1537,18 @@ def _settle_account_day(
             else:
                 # A_daily：仅 as_of == prev_trade_date 生效
                 if prev_trade_date is not None and b_asof == prev_trade_date:
+                    if enforce_cutoff and sub_at and sub_at > cutoff_str:
+                        reason_c = f"文件提交时间({sub_at})晚于执行日盘前截单线({cutoff_str})，严防盘后偷看行情"
+                        conn.execute(
+                            "UPDATE paper_order_batch SET status='rejected_after_cutoff', message=?, settled_date=? WHERE batch_id=?",
+                            (reason_c, trade_date, b_id),
+                        )
+                        conn.execute(
+                            "UPDATE paper_order_event SET status='rejected_after_cutoff', exec_date=?, reason=? WHERE batch_id=? AND status='pending'",
+                            (trade_date, reason_c, b_id),
+                        )
+                        expired_batches += 1
+                        continue
                     active_batch_ids.append(b_id)
                     ev_track_map[b_id] = "A_daily"
                 else:
@@ -1233,7 +1676,10 @@ def _settle_account_day(
             if prev_close is None or prev_close <= 0:
                 _mark_event(ev["event_id"], "rejected_no_prev_close", "缺少前收盘价", code)
                 continue
-            _, limit_down = _price_limits(prev_close, code, name)
+            _, limit_down = _price_limits(
+                prev_close, code, name,
+                etf_limit_pct=(float(etf_meta[code]["limit_pct"]) if (is_etf and code in etf_meta) else None),
+            )
             o_p, h_p, l_p = float(bar["open"]), float(bar["high"]), float(bar["low"])
             if o_p <= limit_down + 0.01 and h_p <= limit_down + 0.01:
                 _mark_event(ev["event_id"], "limit_down_locked", f"一字跌停封死（跌停价 {limit_down:.2f}）", code)
@@ -1255,7 +1701,7 @@ def _settle_account_day(
                     elif l_p <= stop_p:
                         fill_price = float(stop_p)
                     else:
-                        if (ev_track_map.get(ev["batch_id"]) or account["track"]) == "B_weekly":
+                        if _is_weekly_track(ev_track_map.get(ev["batch_id"]) or account["track"]):
                             _mark_event(ev["event_id"], "pending", f"{trade_date} 最低价 {l_p:.2f} 未触及止损价 {stop_p:.2f}，待续挂", code)
                         else:
                             _mark_event(ev["event_id"], "unfilled_stop_not_triggered", f"最低价 {l_p:.2f} 未触及止损价 {stop_p:.2f}", code)
@@ -1277,13 +1723,13 @@ def _settle_account_day(
                     elif h_p >= limit_p:
                         fill_price = float(limit_p)
                     else:
-                        if (ev_track_map.get(ev["batch_id"]) or account["track"]) == "B_weekly":
+                        if _is_weekly_track(ev_track_map.get(ev["batch_id"]) or account["track"]):
                             _mark_event(ev["event_id"], "pending", f"{trade_date} 最高价 {h_p:.2f} 未达减仓价 {limit_p:.2f}，待续挂", code)
                         else:
                             _mark_event(ev["event_id"], "unfilled_price_not_reached", f"最高价 {h_p:.2f} 未达减仓价 {limit_p:.2f}", code)
                         continue
 
-                _, step = _lot_rules(code)
+                _, step = _lot_rules(code, is_etf=is_etf)
                 req_sh = ev.get("requested_shares")
                 tw = ev.get("target_weight_pct")
                 if req_sh is not None:
@@ -1338,7 +1784,10 @@ def _settle_account_day(
                     and bar["volume_shares"] is not None
                     and bar["volume_shares"] > 0
                 ):
-                    _, limit_down = _price_limits(prev_close, code, name)
+                    _, limit_down = _price_limits(
+                prev_close, code, name,
+                etf_limit_pct=(float(etf_meta[code]["limit_pct"]) if (is_etf and code in etf_meta) else None),
+            )
                     o_p, h_p, l_p = float(bar["open"]), float(bar["high"]), float(bar["low"])
                     if not (o_p <= limit_down + 0.01 and h_p <= limit_down + 0.01) and l_p <= sl_p:
                         stop_fill = o_p if o_p <= sl_p else float(sl_p)
@@ -1390,7 +1839,10 @@ def _settle_account_day(
             if prev_close is None or prev_close <= 0:
                 _mark_event(ev["event_id"], "rejected_no_prev_close", "缺少前收盘价", code)
                 continue
-            limit_up, _ = _price_limits(prev_close, code, name)
+            limit_up, _ = _price_limits(
+                prev_close, code, name,
+                etf_limit_pct=(float(etf_meta[code]["limit_pct"]) if (is_etf and code in etf_meta) else None),
+            )
             o_p, l_p = float(bar["open"]), float(bar["low"])
             if o_p >= limit_up - 0.01 and l_p >= limit_up - 0.01:
                 _mark_event(ev["event_id"], "limit_up_locked", f"一字涨停封死（涨停价 {limit_up:.2f}）", code)
@@ -1408,13 +1860,13 @@ def _settle_account_day(
                 elif l_p <= limit_p:
                     fill_price = float(limit_p)
                 else:
-                    if (ev_track_map.get(ev["batch_id"]) or account["track"]) == "B_weekly":
+                    if _is_weekly_track(ev_track_map.get(ev["batch_id"]) or account["track"]):
                         _mark_event(ev["event_id"], "pending", f"{trade_date} 最低价 {l_p:.2f} 未触及限价 {limit_p:.2f}，待续挂", code)
                     else:
                         _mark_event(ev["event_id"], "unfilled_price_not_reached", f"最低价 {l_p:.2f} 未触及限价 {limit_p:.2f}", code)
                     continue
 
-            min_lot, step = _lot_rules(code)
+            min_lot, step = _lot_rules(code, is_etf=is_etf)
             pos = positions.get(code)
             cur_shares = int(pos["shares"]) if pos else 0
             req_sh = ev.get("requested_shares")
@@ -1470,8 +1922,9 @@ def _settle_account_day(
             old_sellable = int(pos["sellable_shares"]) if pos else 0
             new_shares = cur_shares + fill_shares
             new_avg = (cur_shares * old_avg + gross + total_fee) / float(new_shares)
-            # 当日买入 strict T+1：sellable_shares 保持不变！
-            new_sellable = old_sellable if enforce_t1 else new_shares
+            # ETF 按品种区分 T+0 vs T+1；个股严格 T+1
+            is_t0_etf = is_etf and (int((etf_meta.get(code) or {}).get("t_plus", 1)) == 0)
+            new_sellable = (old_sellable + fill_shares) if (is_t0_etf or not enforce_t1) else old_sellable
 
             if pos:
                 pos["shares"] = new_shares
@@ -1589,11 +2042,14 @@ def _settle_account_day(
 
         agg = conn.execute(
             """
-            SELECT COALESCE(SUM(realized_pnl), 0.0), COALESCE(SUM(total_fee), 0.0), COUNT(*)
+            SELECT COALESCE(SUM(realized_pnl), 0.0),
+                   COALESCE(SUM(total_fee), 0.0),
+                   SUM(CASE WHEN side IN ('BUY', 'SELL') THEN 1 ELSE 0 END)
             FROM paper_trade WHERE account_id=?
             """,
             (aid,),
         ).fetchone()
+        trade_cnt_real = int(agg[2] or 0)
 
         conn.execute(
             """
@@ -1606,7 +2062,7 @@ def _settle_account_day(
             (
                 aid, trade_date, round(cash, 2), market_value, total_equity, round(nav, 6),
                 round(daily_ret, 4), round(cum_ret, 4), round(max_dd, 4), round(pos_ratio, 4),
-                round(float(agg[0]), 2), round(unrealized, 2), round(float(agg[1]), 2), int(agg[2]),
+                round(float(agg[0]), 2), round(unrealized, 2), round(float(agg[1]), 2), trade_cnt_real,
             ),
         )
 
@@ -1656,11 +2112,13 @@ def run_paper_trading(
     out_dir: Path,
     sync_dir: Path | None = None,
     active_pool_path: Path | None = None,
+    etf_market_db_path: Path | None = None,
     as_of: str | None = None,
     expected_date: str | None = None,
     init_only: bool = False,
     dry_run: bool = False,
     export_reports: bool = True,
+    ignore_cutoff: bool = False,
 ) -> dict[str, Any]:
     """执行完整多账户模拟盘闭环：校验行情 -> 收件箱扫描 -> 逐日结算 -> 基准对齐 -> 导出与同步。"""
     cfg = load_paper_config(config_path)
@@ -1679,6 +2137,20 @@ def run_paper_trading(
         market = _load_market_snapshot(market_conn, active_codes, index_codes, target_date=as_of_norm)
     finally:
         market_conn.close()
+
+    # 仅在存在启用 ETF 账户或 etf_weighted 基准且库存在时只读加载独立 ETF 库（保证零破坏兼容既有单测）
+    etf_codes = list(cfg.get("etf_pool_codes") or [])
+    has_etf_consumer = any(a["enabled"] and a.get("asset_type") == "etf" for a in cfg["accounts"]) or any(
+        b.get("type") == "etf_weighted" for b in cfg["benchmarks"]
+    )
+    eff_etf_db = etf_market_db_path if etf_market_db_path is not None else (_project_root() / "var" / "fuyao_etf.db")
+    etf_market: dict[str, Any] | None = None
+    if has_etf_consumer and etf_codes and eff_etf_db.is_file():
+        etf_conn = _open_market_readonly(eff_etf_db)
+        try:
+            etf_market = _load_etf_market_snapshot(etf_conn, etf_codes, target_date=as_of_norm)
+        finally:
+            etf_conn.close()
 
     if not market["trading_dates"]:
         raise PaperError(f"只读行情库 {market_db_path} 中无监控池有效日线行情")
@@ -1720,7 +2192,28 @@ def run_paper_trading(
 
         for acc in enabled_accounts:
             aid = acc["account_id"]
-            anchor = _anchor_account_nav(ledger_conn, acc, market["trading_dates"])
+            is_etf_acct = acc.get("asset_type") == "etf"
+            if is_etf_acct:
+                if etf_market is None or not etf_market.get("trading_dates"):
+                    account_summaries[aid] = {
+                        "anchored_at": None,
+                        "settled_days": 0,
+                        "trades": 0,
+                        "inbox": {},
+                        "skipped": "etf_market_db_unavailable",
+                    }
+                    continue
+                acct_market = etf_market
+                acct_pool_codes = etf_codes
+                acct_fees = cfg["etf_fee_rules"]
+                acct_etf_meta = etf_market.get("etf_meta") or cfg.get("etf_meta_by_code") or {}
+            else:
+                acct_market = market
+                acct_pool_codes = active_codes
+                acct_fees = cfg["fee_rules"]
+                acct_etf_meta = {}
+
+            anchor = _anchor_account_nav(ledger_conn, acc, acct_market["trading_dates"])
             inbox_dirs = [out_dir / "accounts" / aid / "orders_inbox"]
             if sync_dir is not None:
                 inbox_dirs.append(Path(sync_dir).expanduser() / "paper_trading" / "accounts" / aid / "orders_inbox")
@@ -1729,14 +2222,19 @@ def run_paper_trading(
                 account_summaries[aid] = {"anchored_at": anchor, "settled_days": 0, "trades": 0, "inbox": {}}
                 continue
 
-            inbox_stats = _ingest_account_inbox(ledger_conn, acc, inbox_dirs, active_codes)
+            inbox_stats = _ingest_account_inbox(ledger_conn, acc, inbox_dirs, acct_pool_codes)
             acct_db_row = ledger_conn.execute(
                 "SELECT max_single_weight_pct, watchlist_meta_json FROM paper_account WHERE account_id=?", (aid,)
             ).fetchone()
+            default_acct_w = (
+                float(acc["max_single_weight_pct"])
+                if acc.get("max_single_weight_pct") is not None
+                else float(cfg["risk_limits"]["max_single_weight_pct"])
+            )
             acct_max_w = (
                 float(acct_db_row["max_single_weight_pct"])
                 if (acct_db_row and acct_db_row["max_single_weight_pct"] is not None)
-                else float(cfg["risk_limits"]["max_single_weight_pct"])
+                else default_acct_w
             )
             ap_info = (pool_meta.get("account_profiles") or {}).get(aid) or {}
             acct_paused: set[str] = {_normalize_code(str(c)) for c in (ap_info.get("paused_codes") or [])}
@@ -1756,28 +2254,32 @@ def run_paper_trading(
                                 acct_sell_only.add(mc)
                 except ValueError:
                     pass
+            acct_holding_only = set() if is_etf_acct else holding_only_set
             last_settled = _get_last_settled_date(ledger_conn, aid)
             settled_days = 0
             total_trades = 0
             if last_settled is not None:
-                unsettled = [d for d in market["trading_dates"] if last_settled < d <= target_date]
-                td_pos = {d: i for i, d in enumerate(market["trading_dates"])}
+                unsettled = [d for d in acct_market["trading_dates"] if last_settled < d <= target_date]
+                td_pos = {d: i for i, d in enumerate(acct_market["trading_dates"])}
                 for d in unsettled:
                     idx = td_pos[d]
-                    prev_td = market["trading_dates"][idx - 1] if idx > 0 else None
+                    prev_td = acct_market["trading_dates"][idx - 1] if idx > 0 else None
                     day_res = _settle_account_day(
                         ledger_conn,
                         acc,
                         d,
                         prev_td,
-                        market["trading_dates"],
-                        market,
-                        cfg["fee_rules"],
+                        acct_market["trading_dates"],
+                        acct_market,
+                        acct_fees,
                         cfg["risk_limits"],
-                        holding_only_codes=holding_only_set,
+                        holding_only_codes=acct_holding_only,
                         paused_codes=acct_paused,
                         sell_only_codes=acct_sell_only,
                         account_max_weight_pct=acct_max_w,
+                        is_etf=is_etf_acct,
+                        etf_meta_by_code=acct_etf_meta,
+                        ignore_cutoff=ignore_cutoff,
                     )
                     settled_days += 1
                     total_trades += day_res["trades"]
@@ -1797,6 +2299,7 @@ def run_paper_trading(
             market,
             target_date,
             active_equal_codes=pool_meta["active_equal_codes"],
+            etf_market=etf_market,
         )
 
         if not dry_run:
@@ -1829,6 +2332,7 @@ def run_paper_trading(
                 out_dir,
                 sync_dir=sync_dir,
                 active_pool_meta=pool_meta,
+                etf_market=etf_market,
             )
 
         return {

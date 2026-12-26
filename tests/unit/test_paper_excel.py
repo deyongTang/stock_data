@@ -209,7 +209,7 @@ class TestPaperExcel(unittest.TestCase):
             self.assertEqual(ws_w["F2"].value, "=ROUND(SUM('交易流水'!M2:M5000),2)")
             self.assertEqual(ws_w["F3"].value, "=ROUND(SUM('交易流水'!Q2:Q5000),2)")
             self.assertEqual(ws_w["F4"].value, "=ROUND(SUM(H9:H40),2)")
-            self.assertEqual(ws_w["F5"].value, "=COUNTA('交易流水'!A2:A5000)")
+            self.assertEqual(ws_w["F5"].value, '=COUNTIF(\'交易流水\'!E2:E5000,"BUY")+COUNTIF(\'交易流水\'!E2:E5000,"SELL")')
             self.assertIn("VLOOKUP(A9,'最新行情'!$A$2:$E$100,2,FALSE)", ws_w["B9"].value)
             self.assertIn("SUMIFS('配置与自选'!$H$7:$H$36,'配置与自选'!$G$7:$G$36,A9)", ws_w["C9"].value)
             self.assertIn("VLOOKUP(A9,'最新行情'!$A$2:$E$100,3,FALSE)", ws_w["F9"].value)

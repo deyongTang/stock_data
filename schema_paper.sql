@@ -33,17 +33,19 @@ CREATE TABLE IF NOT EXISTS paper_position (
 );
 
 CREATE TABLE IF NOT EXISTS paper_order_batch (
-    batch_id     INTEGER PRIMARY KEY AUTOINCREMENT,
-    account_id   TEXT NOT NULL,
-    as_of        TEXT NOT NULL,
-    track        TEXT,
-    model        TEXT,
-    source_file  TEXT NOT NULL,
-    file_sha256  TEXT NOT NULL,
-    status       TEXT NOT NULL,
-    message      TEXT,
-    ingested_at  TEXT NOT NULL,
-    settled_date TEXT,
+    batch_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id     TEXT NOT NULL,
+    as_of          TEXT NOT NULL,
+    track          TEXT,
+    model          TEXT,
+    prompt_version TEXT,
+    source_file    TEXT NOT NULL,
+    file_sha256    TEXT NOT NULL,
+    submitted_at   TEXT,
+    status         TEXT NOT NULL,
+    message        TEXT,
+    ingested_at    TEXT NOT NULL,
+    settled_date   TEXT,
     UNIQUE (account_id, as_of),
     FOREIGN KEY (account_id) REFERENCES paper_account(account_id)
 );
@@ -163,4 +165,22 @@ CREATE TABLE IF NOT EXISTS paper_settle_run (
     status             TEXT NOT NULL,
     summary_json       TEXT NOT NULL,
     message            TEXT
+);
+
+CREATE TABLE IF NOT EXISTS paper_corp_action_event (
+    ca_event_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id         TEXT NOT NULL,
+    ex_date            TEXT NOT NULL,
+    code               TEXT NOT NULL,
+    name               TEXT NOT NULL,
+    shares_before      INTEGER NOT NULL,
+    dividend_per_share REAL NOT NULL DEFAULT 0.0,
+    per_share_bonus    REAL NOT NULL DEFAULT 0.0,
+    cash_dividend_yuan REAL NOT NULL DEFAULT 0.0,
+    bonus_shares       INTEGER NOT NULL DEFAULT 0,
+    avg_cost_before    REAL NOT NULL,
+    avg_cost_after     REAL NOT NULL,
+    created_at         TEXT NOT NULL,
+    UNIQUE (account_id, code, ex_date),
+    FOREIGN KEY (account_id) REFERENCES paper_account(account_id)
 );

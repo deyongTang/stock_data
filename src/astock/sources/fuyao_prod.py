@@ -1502,6 +1502,9 @@ def validate_prod_snapshot(
         stock_latest_dates[code] = latest_q_date
         info["quote_days"] = len(quotes)
         info["latest_quote_date"] = latest_q_date
+        info["latest_volume_shares"] = quotes[-1]["volume_shares"]
+        info["bad_ohlc"] = bad_ohlc
+        info["suspended"] = False
         per_stock[code] = info
 
     latest_trade_date = max(stock_latest_dates.values()) if stock_latest_dates else None
@@ -1596,20 +1599,85 @@ def validate_prod_snapshot(
         elif info["notices_interpreted"] == 0:
             warnings.append(f"{code}({name}): 暂无含结构化解读的官方公告")
 
+    suspended_codes: list[str] = []
     if latest_trade_date:
         if norm_expected and latest_trade_date != norm_expected:
             errors.append(
                 f"监控池最新交易日({latest_trade_date})未达到目标交易日({norm_expected})（疑似上游停更或抓取为空）"
             )
 
+        # 先校验宽基基准指数在 latest_trade_date 均完整有效（作为判断是否单股停牌的核心锚点）
+        bench_errors_before = len(errors)
+        all_benchmarks_fresh = True
+        for b_code, b_name in benchmarks:
+            b_ths = b_code.strip().upper()
+            b_row = conn.execute(
+                "SELECT close FROM fuyao_index_quote WHERE thscode=? AND trade_date=?",
+                (b_ths, latest_trade_date),
+            ).fetchone()
+            if b_row is None or not _is_finite_pos(b_row["close"]):
+                all_benchmarks_fresh = False
+                break
+
+        # 判断是否有至少 1 只健康标的拥有新鲜日线(volume>0) + 当日估值快照
+        healthy_fresh_codes: set[str] = set()
+        for code in plain_codes:
+            info = per_stock.get(code) or {}
+            if info.get("latest_quote_date") != latest_trade_date:
+                continue
+            lv = info.get("latest_volume_shares")
+            if lv is None or not _is_finite_pos(lv):
+                continue
+            if info.get("bad_ohlc", 0) != 0:
+                continue
+            snap_chk = conn.execute(
+                "SELECT trade_date FROM fuyao_valuation_snapshot WHERE code=? AND trade_date=?",
+                (code, latest_trade_date),
+            ).fetchone()
+            if snap_chk is not None:
+                healthy_fresh_codes.add(code)
+
+        # 仅在多股池 + 基准全齐 + 至少 1 只健康标的 + 目标日已达到 时允许单股停牌隔离
+        can_isolate_suspension = (
+            len(plain_codes) >= 2
+            and all_benchmarks_fresh
+            and len(healthy_fresh_codes) >= 1
+            and (not norm_expected or latest_trade_date == norm_expected)
+        )
+
         for code, d in stock_latest_dates.items():
-            if d != latest_trade_date:
+            info = per_stock.get(code) or {}
+            lv = info.get("latest_volume_shares")
+            is_zero_vol = (lv is not None and math.isfinite(float(lv)) and float(lv) == 0.0)
+            is_stale = (d != latest_trade_date)
+            # 若估值快照日期严格晚于最新日线日期，属于跨源日期错位脏数据，绝不误放行为停牌
+            snap_dt_row = conn.execute(
+                "SELECT MAX(trade_date) FROM fuyao_valuation_snapshot WHERE code=? AND trade_date <= ?",
+                (code, cutoff or latest_trade_date),
+            ).fetchone()
+            snap_dt = str(snap_dt_row[0]) if (snap_dt_row and snap_dt_row[0]) else None
+            snap_not_ahead = (snap_dt is None or snap_dt <= d)
+            if (
+                (is_stale or is_zero_vol)
+                and can_isolate_suspension
+                and snap_not_ahead
+                and info.get("bad_ohlc", 0) == 0
+                and info.get("quote_days", 0) >= 1
+                and info.get("financial_periods", 0) >= 1
+            ):
+                info["suspended"] = True
+                suspended_codes.append(code)
+                warnings.append(
+                    f"{code}({info.get('name', code)}): 目标日({latest_trade_date})疑似停牌（最近成交日 {d}），已按单股停牌隔离机制放行其余健康标的"
+                )
+            elif is_stale:
                 errors.append(
                     f"{code}: 最新行情日期({d})与监控池最新交易日({latest_trade_date})不一致（疑似缺数或停牌）"
                 )
 
-        # 估值快照日期必须对齐最新交易日，且所有数值列必须有限
+        # 估值快照日期必须对齐最新交易日（停牌隔离股豁免日期对齐报错，但仍检查既有快照字段有限性）
         for code in plain_codes:
+            is_susp = bool((per_stock.get(code) or {}).get("suspended"))
             if cutoff:
                 snap = conn.execute(
                     """
@@ -1631,8 +1699,9 @@ def validate_prod_snapshot(
                     (code,),
                 ).fetchone()
             if snap is None:
-                errors.append(f"{code}: 缺少估值快照")
-            elif snap["trade_date"] != latest_trade_date:
+                if not is_susp:
+                    errors.append(f"{code}: 缺少估值快照")
+            elif snap["trade_date"] != latest_trade_date and not is_susp:
                 errors.append(
                     f"{code}: 估值快照日期({snap['trade_date']})与最新交易日({latest_trade_date})不对齐"
                 )
@@ -1702,6 +1771,7 @@ def validate_prod_snapshot(
         "latest_trade_date": latest_trade_date,
         "expected_trade_date": norm_expected,
         "as_of": eff_as_of,
+        "suspended_codes": suspended_codes,
         "errors": errors,
         "warnings": warnings,
         "per_stock": per_stock,
@@ -2727,7 +2797,10 @@ def build_prod_brief(
             ).fetchall()
         ]
 
+        is_suspended = bool(((gate_report.get("per_stock") or {}).get(code) or {}).get("suspended"))
         md.append(f"### {basic['name']}（`{basic['thscode']}`）")
+        if is_suspended:
+            md.append(f"> ⚠️ 【停牌提示】该标的今日停牌，沿用最近成交日 `{latest_q['trade_date']}` 收盘价，模拟盘自动禁买禁卖。")
         ind_label = (
             f"{basic['industry_name']}（`{basic['industry_code']}`）"
             if basic.get("industry_name")
@@ -3109,6 +3182,7 @@ def build_prod_brief(
         vol_info = portfolio_risk["volatility"].get(code, {})
         stock_payload = {
             "basic": basic,
+            "suspended": is_suspended,
             "concepts": concepts,
             "latest_quote": dict(latest_q),
             "returns": {
@@ -3181,6 +3255,8 @@ def build_prod_brief(
             pct_chg = latest_q["pct_change"]
 
             event_tags: list[str] = []
+            if is_suspended:
+                event_tags.append("停牌")
             if pct_chg is not None and abs(pct_chg) >= 4.0:
                 event_tags.append("大幅波动")
             if new_notices_cnt > 0:
@@ -3277,6 +3353,7 @@ def build_prod_brief(
             "generated_at": generated_at,
             "source": "同花顺扶摇官方 API（主源）+ 富途 OpenAPI（增量补充）",
             "gate": gate_report,
+            "suspended_codes": list(gate_report.get("suspended_codes") or []),
             "daily_delta": daily_delta_payload,
             "market_sentiment": market_sentiment,
             "cross_market": futu_ctx.get("cross_market"),
@@ -3291,6 +3368,7 @@ def build_prod_brief(
             "generated_at": generated_at,
             "source": "同花顺扶摇官方 API（单一源）",
             "gate": gate_report,
+            "suspended_codes": list(gate_report.get("suspended_codes") or []),
             "market_sentiment": market_sentiment,
             "portfolio_risk": portfolio_risk,
             "benchmarks": bench_stats,

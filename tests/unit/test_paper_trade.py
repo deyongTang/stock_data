@@ -748,12 +748,15 @@ class TestPaperTrade(unittest.TestCase):
             self.assertIn("paper_trading/accounts/deyong_daily/orders_inbox/", port_md)
             self.assertIn("可直接粘贴给大模型的当前持仓块", port_md)
             self.assertIn("601225 陕西煤业 100 股", port_md)
-            # Structured subdirs: paper_trading/ and prompts/ (all 6 prompt files synced)
+            # Structured subdirs: paper_trading/ and prompts/ (all 9 prompt files synced)
             self.assertTrue((gd_dir / "paper_trading" / "leaderboard.md").is_file())
             self.assertTrue((gd_dir / "paper_trading" / "leaderboard.csv").is_file())
-            self.assertEqual(len(res["export"]["prompts_synced"]), 6)
+            self.assertEqual(len(res["export"]["prompts_synced"]), 9)
             for fname in (
                 "SKILL.md",
+                "SKILL_ETF.md",
+                "etf_allocation_prompt.md",
+                "weekly_review_prompt.md",
                 "PROMPT_模拟盘通用提示词.md",
                 "PARTNER_GUIDE.md",
                 "stock_analysis_daily_prompt.md",

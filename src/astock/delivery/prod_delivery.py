@@ -181,6 +181,8 @@ def load_delivery_config(env_path: str | Path | None = None) -> dict[str, Any]:
     except ValueError as exc:
         raise DeliveryError(f"SMTP_PORT 配置非法：{raw_port!r}") from exc
 
+    email_to = _parse_recipients(_get("REPORT_EMAIL_TO", ""))
+    alert_to = _parse_recipients(_get("ALERT_EMAIL_TO", "")) or email_to[:1]
     return {
         "gdrive_sync_dir": _get("GDRIVE_SYNC_DIR", ""),
         "smtp_host": _get("SMTP_HOST", "smtp.qq.com") or "smtp.qq.com",
@@ -189,7 +191,39 @@ def load_delivery_config(env_path: str | Path | None = None) -> dict[str, Any]:
         "smtp_user": _get("SMTP_USER", ""),
         "smtp_password": _get("SMTP_PASSWORD", ""),
         "smtp_from_name": _get("SMTP_FROM_NAME", "A股投研数据底座") or "A股投研数据底座",
-        "email_to": _parse_recipients(_get("REPORT_EMAIL_TO", "")),
+        "email_to": email_to,
+        "alert_to": alert_to,
+        "futu_key_expires_at": _get("FUTU_KEY_EXPIRES_AT", ""),
+    }
+
+
+def check_key_expiry(
+    expires_at_str: str | None,
+    *,
+    today: Any | None = None,
+    warn_days: int = 7,
+) -> dict[str, Any]:
+    """检查富途 Key 到期倒计时（返回 ok / warning / expired）。"""
+    raw = str(expires_at_str or "").strip()
+    if not raw:
+        return {"configured": False, "expires_at": None, "days_left": None, "status": "ok"}
+    try:
+        exp_d = datetime.strptime(raw[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return {"configured": True, "expires_at": raw, "days_left": None, "status": "warning", "error": "日期格式非法(需 YYYY-MM-DD)"}
+    ref_d = today if today is not None else datetime.now(SHANGHAI_TZ).date()
+    days_left = (exp_d - ref_d).days
+    if days_left < 0:
+        status = "expired"
+    elif days_left <= warn_days:
+        status = "warning"
+    else:
+        status = "ok"
+    return {
+        "configured": True,
+        "expires_at": exp_d.isoformat(),
+        "days_left": days_left,
+        "status": status,
     }
 
 
@@ -353,6 +387,77 @@ def sync_release_to_gdrive_dir(
     }
 
 
+def sync_etf_release_to_gdrive_dir(
+    release: dict[str, Any],
+    sync_dir: Path,
+    *,
+    state_path: Path | None = None,
+    force: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """将已验签 ETF 配置底稿同步至 Google Drive（根目录唯一 latest + archive/etf/YYYY-MM/ 冷归档）。"""
+    target_dir = Path(sync_dir).expanduser()
+    if not target_dir.is_dir() and not target_dir.parent.is_dir():
+        raise DeliveryError(
+            f"Google Drive 本地同步目录未挂载或父目录不存在：{target_dir}（请确认客户端已挂载）"
+        )
+
+    date_tag = release["as_of"].replace("-", "")
+    archive_dir = target_dir / "archive" / "etf" / release["as_of"][:7]
+    dated_path = archive_dir / f"etf_allocation_report_{date_tag}.md"
+    latest_path = target_dir / "etf_allocation_report_latest.md"
+    eff_state_path = state_path or default_delivery_state_path()
+
+    state = _load_state(eff_state_path)
+    prev_gd = state.get("gdrive_etf") if isinstance(state.get("gdrive_etf"), dict) else {}
+    if (
+        not force
+        and prev_gd.get("md_sha256") == release["md_sha256"]
+        and dated_path.is_file()
+        and latest_path.is_file()
+    ):
+        return {
+            "status": "skipped_duplicate",
+            "dated_path": str(dated_path),
+            "latest_path": str(latest_path),
+            "md_sha256": release["md_sha256"],
+        }
+
+    if dry_run:
+        return {
+            "status": "dry_run",
+            "dated_path": str(dated_path),
+            "latest_path": str(latest_path),
+            "bytes": len(release["md_bytes"]),
+        }
+
+    target_dir.mkdir(exist_ok=True)
+    md_bytes: bytes = release["md_bytes"]
+    _atomic_write_bytes(dated_path, md_bytes)
+    _atomic_write_bytes(latest_path, md_bytes)
+
+    expected_sha = release["md_sha256"]
+    if hashlib.sha256(dated_path.read_bytes()).hexdigest() != expected_sha:
+        raise DeliveryError(f"云盘 ETF 归档文件写入回读校验失败：{dated_path}")
+    if hashlib.sha256(latest_path.read_bytes()).hexdigest() != expected_sha:
+        raise DeliveryError(f"云盘 ETF 最新指针文件写入回读校验失败：{latest_path}")
+
+    state["gdrive_etf"] = {
+        "as_of": release["as_of"],
+        "md_sha256": expected_sha,
+        "run_id": release["run_id"],
+        "delivered_at": _now_local(),
+    }
+    _save_state(eff_state_path, state)
+
+    return {
+        "status": "synced",
+        "dated_path": str(dated_path),
+        "latest_path": str(latest_path),
+        "md_sha256": expected_sha,
+    }
+
+
 def _fmt_num(val: Any, digits: int = 2, suffix: str = "") -> str:
     if val is None:
         return "—"
@@ -383,7 +488,11 @@ def _fmt_flow(val: Any) -> str:
     return f"{num / 1e4:+.1f}万"
 
 
-def _render_email_bodies(release: dict[str, Any]) -> tuple[str, str]:
+def _render_email_bodies(
+    release: dict[str, Any],
+    *,
+    key_expiry_info: dict[str, Any] | None = None,
+) -> tuple[str, str]:
     payload = release.get("json_payload") or {}
     as_of = release["as_of"]
     run_id = release["run_id"]
@@ -410,6 +519,22 @@ def _render_email_bodies(release: dict[str, Any]) -> tuple[str, str]:
             "质量门禁：<strong style=\"color:#059669;\">PASSED</strong></p>"
         ),
     ]
+
+    if key_expiry_info and key_expiry_info.get("configured") and key_expiry_info.get("status") in ("warning", "expired"):
+        exp_dt = key_expiry_info.get("expires_at") or "未知"
+        d_left = key_expiry_info.get("days_left")
+        if key_expiry_info["status"] == "expired":
+            notice = f"提醒：富途 OpenAPI Key 已于 {exp_dt} 过期（已超 {abs(int(d_left))} 天），请尽快登录后台续期。"
+        elif d_left is not None:
+            notice = f"提醒：富途 OpenAPI Key 将于 {exp_dt} 到期（剩余 {d_left} 天），请提前续期避免增量数据中断。"
+        else:
+            notice = f"提醒：FUTU_KEY_EXPIRES_AT={exp_dt} 格式异常，请检查 .env。"
+        text_lines.insert(0, f"【{notice}】\n")
+        html_parts.insert(
+            1,
+            "<div style=\"background:#fef3c7;border:1px solid #f59e0b;color:#92400e;padding:8px 12px;"
+            f"border-radius:6px;margin:0 0 12px 0;font-size:13px;\"><strong>{html.escape(notice)}</strong></div>",
+        )
 
     td_style = "border:1px solid #e5e7eb;padding:6px 8px;font-size:13px;"
     th_style = "border:1px solid #d1d5db;background:#f3f4f6;padding:6px 8px;font-size:13px;text-align:left;"
@@ -530,7 +655,8 @@ def build_release_email_message(release: dict[str, Any], smtp_cfg: dict[str, Any
     date_tag = as_of.replace("-", "")
     codes = release["codes"]
 
-    plain_body, html_body = _render_email_bodies(release)
+    key_exp = check_key_expiry(smtp_cfg.get("futu_key_expires_at"))
+    plain_body, html_body = _render_email_bodies(release, key_expiry_info=key_exp)
 
     msg = EmailMessage()
     msg["Subject"] = f"[盘后投研底稿] {as_of} 监控池({len(codes)}只) 双源权威数据报告"
@@ -629,3 +755,69 @@ def send_release_email(
         "subject": subject,
         "recipients": len(recipients),
     }
+
+
+def send_alert_email(
+    subject: str,
+    body: str,
+    smtp_cfg: dict[str, Any],
+    *,
+    dedup_key: str | None = None,
+    state_path: Path | None = None,
+    dry_run: bool = False,
+    smtp_factory: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """向 ALERT_EMAIL_TO（回退首收件人）发送系统告警邮件，支持脱敏与可选日内幂等去重。"""
+    host = str(smtp_cfg.get("smtp_host") or "").strip()
+    port = int(smtp_cfg.get("smtp_port") or 465)
+    use_ssl = bool(smtp_cfg.get("smtp_use_ssl", True))
+    user = str(smtp_cfg.get("smtp_user") or "").strip()
+    password = str(smtp_cfg.get("smtp_password") or "")
+    recipients = list(smtp_cfg.get("alert_to") or (smtp_cfg.get("email_to") or [])[:1])
+    smtp_from_name = str(smtp_cfg.get("smtp_from_name") or "A股投研数据底座").strip()
+
+    if not host or not user or not password or not recipients:
+        raise DeliveryError("告警邮件 SMTP 配置不完整（需 SMTP_HOST、SMTP_USER、SMTP_PASSWORD 与 ALERT_EMAIL_TO/REPORT_EMAIL_TO）")
+
+    safe_body = _sanitize_secret(body or "", password)
+    safe_subject = _sanitize_secret(subject or "[系统告警]", password)
+
+    eff_state_path = state_path or default_delivery_state_path()
+    state = _load_state(eff_state_path)
+    alerts_state = state.get("alerts") if isinstance(state.get("alerts"), dict) else {}
+    today_tag = datetime.now(SHANGHAI_TZ).strftime("%Y-%m-%d")
+    if dedup_key and alerts_state.get(dedup_key) == today_tag:
+        return {"status": "skipped_duplicate", "recipients": len(recipients), "dedup_key": dedup_key}
+
+    if dry_run:
+        return {"status": "dry_run", "recipients": len(recipients), "subject": safe_subject}
+
+    msg = EmailMessage()
+    msg["Subject"] = safe_subject
+    msg["From"] = formataddr((smtp_from_name, user))
+    msg["To"] = ", ".join(recipients)
+    msg.set_content(safe_body)
+    html_body = (
+        "<!doctype html><html><body style=\"font-family:-apple-system,BlinkMacSystemFont,sans-serif;color:#1f2937;\">"
+        f"<h3 style=\"color:#b91c1c;margin:0 0 8px 0;\">{html.escape(safe_subject)}</h3>"
+        f"<pre style=\"background:#f9fafb;border:1px solid #e5e7eb;padding:12px;border-radius:6px;white-space:pre-wrap;font-size:12px;\">{html.escape(safe_body)}</pre>"
+        "</body></html>"
+    )
+    msg.add_alternative(html_body, subtype="html")
+
+    factory = smtp_factory or _default_smtp_factory
+    try:
+        with factory(host, port, use_ssl) as server:
+            if not use_ssl:
+                server.starttls(context=ssl.create_default_context())
+            _smtp_login(server, host, user, password)
+            server.send_message(msg)
+    except Exception as exc:
+        raise DeliveryError(_sanitize_secret(f"告警邮件发送失败：{type(exc).__name__}: {exc}", password)) from exc
+
+    if dedup_key:
+        alerts_state[dedup_key] = today_tag
+        state["alerts"] = alerts_state
+        _save_state(eff_state_path, state)
+
+    return {"status": "sent", "recipients": len(recipients), "subject": safe_subject}

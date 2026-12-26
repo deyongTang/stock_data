@@ -1,0 +1,83 @@
+{
+  "name": "C线中长线跨资产 ETF 配置池",
+  "purpose": "同花顺扶摇 /api/fund/* 原生权威源同步、零脏数据门禁与周频大类资产轮动底稿",
+  "etfs": [
+    {
+      "code": "510300",
+      "thscode": "510300.SH",
+      "name": "沪深300ETF",
+      "asset_class": "A股大盘核心",
+      "t_plus": 1,
+      "limit_pct": 10.0,
+      "is_qdii": false
+    },
+    {
+      "code": "512890",
+      "thscode": "512890.SH",
+      "name": "红利低波ETF",
+      "asset_class": "A股红利防守",
+      "t_plus": 1,
+      "limit_pct": 10.0,
+      "is_qdii": false
+    },
+    {
+      "code": "588000",
+      "thscode": "588000.SH",
+      "name": "科创50ETF",
+      "asset_class": "A股硬科技成长",
+      "t_plus": 1,
+      "limit_pct": 20.0,
+      "is_qdii": false
+    },
+    {
+      "code": "512480",
+      "thscode": "512480.SH",
+      "name": "半导体ETF",
+      "asset_class": "A股高弹性行业",
+      "t_plus": 1,
+      "limit_pct": 10.0,
+      "is_qdii": false
+    },
+    {
+      "code": "513180",
+      "thscode": "513180.SH",
+      "name": "恒生科技ETF",
+      "asset_class": "港股科技弹性",
+      "t_plus": 0,
+      "limit_pct": 10.0,
+      "is_qdii": true
+    },
+    {
+      "code": "513100",
+      "thscode": "513100.SH",
+      "name": "纳指ETF",
+      "asset_class": "美股科技/美元资产",
+      "t_plus": 0,
+      "limit_pct": 10.0,
+      "is_qdii": true
+    },
+    {
+      "code": "518880",
+      "thscode": "518880.SH",
+      "name": "黄金ETF",
+      "asset_class": "大宗商品/抗通胀避险",
+      "t_plus": 0,
+      "limit_pct": 10.0,
+      "is_qdii": false
+    },
+    {
+      "code": "511090",
+      "thscode": "511090.SH",
+      "name": "30年国债ETF",
+      "asset_class": "长期利率债避风港",
+      "t_plus": 0,
+      "limit_pct": 10.0,
+      "is_qdii": false
+    }
+  ],
+  "balanced_benchmark_weights": {
+    "510300": 0.50,
+    "518880": 0.25,
+    "511090": 0.25
+  }
+}

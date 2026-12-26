@@ -573,7 +573,7 @@ def export_account_excel(
         ("E2", "累计税费", "F2", "=ROUND(SUM('交易流水'!M2:M5000),2)", _FMT_MONEY),
         ("E3", "累计已实现盈亏", "F3", "=ROUND(SUM('交易流水'!Q2:Q5000),2)", _FMT_MONEY),
         ("E4", "持仓浮动盈亏", "F4", "=ROUND(SUM(H9:H40),2)", _FMT_MONEY),
-        ("E5", "成交笔数", "F5", "=COUNTA('交易流水'!A2:A5000)", _FMT_INT),
+        ("E5", "成交笔数", "F5", '=COUNTIF(\'交易流水\'!E2:E5000,"BUY")+COUNTIF(\'交易流水\'!E2:E5000,"SELL")', _FMT_INT),
     ]
     for lbl_ref, lbl_txt, val_ref, val_expr, num_fmt in summary_cells:
         lc = ws_w[lbl_ref]
@@ -630,11 +630,13 @@ def export_account_excel(
             value=(
                 f'=IF(A{r}="","",SUMIFS(\'配置与自选\'!$H$7:$H$36,\'配置与自选\'!$G$7:$G$36,A{r})'
                 f'+SUMIFS(\'交易流水\'!$G$2:$G$5000,\'交易流水\'!$C$2:$C$5000,A{r},\'交易流水\'!$E$2:$E$5000,"BUY")'
+                f'+SUMIFS(\'交易流水\'!$G$2:$G$5000,\'交易流水\'!$C$2:$C$5000,A{r},\'交易流水\'!$E$2:$E$5000,"BONUS")'
                 f'-SUMIFS(\'交易流水\'!$G$2:$G$5000,\'交易流水\'!$C$2:$C$5000,A{r},\'交易流水\'!$E$2:$E$5000,"SELL"))'
             ),
         )
         cc.number_format = _FMT_INT
-        ws_w.cell(row=r, column=6, value=f'=IF(A{r}="","",IFERROR(VLOOKUP(A{r},\'最新行情\'!$A$2:$E$100,3,FALSE),E{r}))').number_format = _FMT_PRICE2
+        price_fmt = _FMT_PRICE if (account.get("asset_type") == "etf") else _FMT_PRICE2
+        ws_w.cell(row=r, column=6, value=f'=IF(A{r}="","",IFERROR(VLOOKUP(A{r},\'最新行情\'!$A$2:$E$100,3,FALSE),E{r}))').number_format = price_fmt
         ws_w.cell(row=r, column=7, value=f'=IF(A{r}="","",ROUND(C{r}*F{r},2))').number_format = _FMT_MONEY
         ws_w.cell(row=r, column=8, value=f'=IF(A{r}="","",ROUND((F{r}-E{r})*C{r},2))').number_format = _FMT_MONEY
         ws_w.cell(row=r, column=9, value=f'=IF(OR(A{r}="",E{r}=0,C{r}=0),"",(F{r}-E{r})/E{r})').number_format = _FMT_PCT
@@ -783,7 +785,13 @@ def export_account_excel(
     ws_q.row_dimensions[1].height = 22
 
     held_codes = [str(p["code"]) for p in positions]
-    quote_codes = list(dict.fromkeys([*eff_wl, *held_codes, *cfg["pool_codes"]]))
+    is_etf_acct = account.get("asset_type") == "etf"
+    if is_etf_acct:
+        etf_pool_list = list(cfg.get("etf_pool_codes") or [])
+        quote_codes = list(dict.fromkeys([*etf_pool_list, *eff_wl, *held_codes]))
+    else:
+        quote_codes = list(dict.fromkeys([*eff_wl, *held_codes, *cfg["pool_codes"]]))
+    q_price_fmt = _FMT_PRICE if is_etf_acct else _FMT_PRICE2
     quotes = market.get("quotes") or {}
     closes_by_code = market.get("closes_by_code") or {}
     trading_dates = market.get("trading_dates") or []
@@ -809,7 +817,7 @@ def export_account_excel(
         c_b = ws_q.cell(row=q_row_idx, column=2, value=names.get(code, code))
         c_c = ws_q.cell(row=q_row_idx, column=3, value=round(float(last_px), 4) if last_px is not None else None)
         if last_px is not None:
-            c_c.number_format = _FMT_PRICE2
+            c_c.number_format = q_price_fmt
         c_d = ws_q.cell(row=q_row_idx, column=4, value=round(pct, 6) if pct is not None else None)
         if pct is not None:
             c_d.number_format = _FMT_PCT

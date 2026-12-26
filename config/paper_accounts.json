@@ -1,6 +1,7 @@
 {
   "schema_version": 1,
   "pool_config": "config/watch_pool.json",
+  "etf_pool_config": "config/etf_pool.json",
   "default_initial_cash": 200000.0,
   "fee_rules": {
     "commission_rate": 0.00025,
@@ -8,12 +9,20 @@
     "sell_stamp_duty_rate": 0.0005,
     "transfer_fee_rate": 0.00001
   },
+  "etf_fee_rules": {
+    "commission_rate": 0.00025,
+    "min_commission": 5.0,
+    "sell_stamp_duty_rate": 0.0,
+    "transfer_fee_rate": 0.0
+  },
   "risk_limits": {
     "max_single_weight_pct": 40.0,
     "min_single_weight_pct": 10.0,
     "max_allowed_single_weight_pct": 50.0,
     "enforce_t_plus_1": true,
-    "auto_stop_loss": true
+    "auto_stop_loss": true,
+    "enforce_order_cutoff": true,
+    "order_cutoff_time": "09:25"
   },
   "watchlist_limits": {
     "max_personal_codes_per_account": 5,
@@ -22,39 +31,65 @@
   "accounts": [
     {
       "account_id": "deyong_daily",
-      "display_name": "德勇-日线模拟盘",
+      "display_name": "德勇-日线个股",
       "owner": "deyong",
       "track": "A_daily",
+      "asset_type": "stock",
       "initial_cash": 200000.0,
       "start_date": "2026-12-25",
       "enabled": true,
-      "description": "日线短波段策略对照账户（每日盘后出指令，次日真实OHLC客观撮合）"
+      "description": "A线：个股日线短波段对照账户（每日盘后决策，次日OHLC客观撮合）"
+    },
+    {
+      "account_id": "deyong_weekly",
+      "display_name": "德勇-周线个股",
+      "owner": "deyong",
+      "track": "B_weekly",
+      "asset_type": "stock",
+      "initial_cash": 200000.0,
+      "start_date": "2026-12-25",
+      "enabled": true,
+      "description": "B线：个股周线趋势对照账户（每周五复盘，未来1–4周配置，5日窗口续挂）"
+    },
+    {
+      "account_id": "deyong_etf_weekly",
+      "display_name": "德勇-中长线ETF",
+      "owner": "deyong",
+      "track": "C_etf_weekly",
+      "asset_type": "etf",
+      "initial_cash": 200000.0,
+      "start_date": "2026-12-25",
+      "max_single_weight_pct": 50.0,
+      "enabled": true,
+      "description": "C线：中长线跨资产 ETF 大类轮动账户（免印花税、按品种区分T+0/T+1，每周五复盘）"
     },
     {
       "account_id": "liuhongjing_daily",
-      "display_name": "刘红景-日线模拟盘",
+      "display_name": "刘红景-日线个股",
       "owner": "liuhongjing",
       "track": "A_daily",
+      "asset_type": "stock",
       "initial_cash": 200000.0,
       "start_date": "2026-12-25",
       "enabled": true,
-      "description": "刘红景日线短波段策略对照账户（共用同一数据源与撮合规则）"
+      "description": "合作伙伴日线短波段策略对照账户（共用同一数据源与撮合规则）"
     },
     {
       "account_id": "xukai_daily",
-      "display_name": "xukai-日线模拟盘",
+      "display_name": "xukai-日线个股",
       "owner": "xukai",
       "track": "A_daily",
+      "asset_type": "stock",
       "initial_cash": 200000.0,
       "start_date": "2026-12-25",
       "enabled": true,
-      "description": "xukai 日线短波段策略对照账户（共用同一数据源与撮合规则）"
+      "description": "合作伙伴日线短波段策略对照账户（共用同一数据源与撮合规则）"
     }
   ],
   "benchmarks": [
     {
       "benchmark_id": "benchmark_equal",
-      "display_name": "基准-监控池等权持有",
+      "display_name": "基准-个股池等权持有",
       "type": "equal_weight_pool",
       "initial_cash": 200000.0
     },
@@ -63,6 +98,12 @@
       "display_name": "基准-沪深300指数",
       "type": "index",
       "thscode": "000300.SH",
+      "initial_cash": 200000.0
+    },
+    {
+      "benchmark_id": "benchmark_etf_balanced",
+      "display_name": "基准-全天候静态ETF(50股/25金/25债)",
+      "type": "etf_weighted",
       "initial_cash": 200000.0
     }
   ]

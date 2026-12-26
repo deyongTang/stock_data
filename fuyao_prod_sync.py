@@ -284,25 +284,51 @@ def main(argv=None) -> int:
                         f"（严格过滤泛市场噪音 {news_stats['filtered_out']} 条）"
                     )
 
-                    # 强制核验本轮在线采集覆盖，彻底杜绝“缓存里已有今日旧数据但本轮在线全返回空”误过关
-                    missing_fresh: list[str] = []
-                    for c in codes:
-                        p_code = from_thscode(c)
-                        if (
-                            (q_stats.get("per_code_rows") or {}).get(p_code, 0) <= 0
-                            or (q_stats.get("per_code_max_date") or {}).get(p_code) != expected_trade_date
-                        ):
-                            missing_fresh.append(f"quote:{p_code}")
-                        if (v_stats.get("per_code_dates") or {}).get(p_code) != expected_trade_date:
-                            missing_fresh.append(f"valuation:{p_code}")
+                    # 强制核验本轮在线采集覆盖（支持多股池严格单股停牌隔离，绝不放过全员/基准断更）
+                    missing_bench: list[str] = []
                     for b_code, _ in benchmarks:
                         b_ths = str(b_code).strip().upper()
                         if (i_stats.get("per_index_max_date") or {}).get(b_ths) != expected_trade_date:
-                            missing_fresh.append(f"benchmark:{b_ths}")
-                    if missing_fresh:
+                            missing_bench.append(f"benchmark:{b_ths}")
+
+                    missing_fresh: list[str] = []
+                    healthy_codes: list[str] = []
+                    missing_stock_codes: list[str] = []
+                    for c in codes:
+                        p_code = from_thscode(c)
+                        q_ok = (
+                            (q_stats.get("per_code_rows") or {}).get(p_code, 0) > 0
+                            and (q_stats.get("per_code_max_date") or {}).get(p_code) == expected_trade_date
+                        )
+                        v_ok = (v_stats.get("per_code_dates") or {}).get(p_code) == expected_trade_date
+                        if q_ok and v_ok:
+                            healthy_codes.append(p_code)
+                        else:
+                            if not q_ok:
+                                missing_fresh.append(f"quote:{p_code}")
+                            if not v_ok:
+                                missing_fresh.append(f"valuation:{p_code}")
+                            missing_stock_codes.append(p_code)
+
+                    isolated_susp: list[str] = []
+                    if missing_stock_codes and len(codes) >= 2 and not missing_bench and len(healthy_codes) >= 1:
+                        all_have_history = True
+                        for mc in missing_stock_codes:
+                            h_row = work_conn.execute(
+                                "SELECT COUNT(*) FROM fuyao_daily_quote WHERE code=?", (mc,)
+                            ).fetchone()
+                            if not h_row or int(h_row[0]) < 1:
+                                all_have_history = False
+                                break
+                        if all_have_history:
+                            isolated_susp = list(missing_stock_codes)
+                            print(f"[suspended] 疑似停牌隔离（交由质量门禁复验）：{', '.join(isolated_susp)}")
+
+                    if missing_bench or (missing_fresh and not isolated_susp):
+                        all_miss = [*missing_fresh, *missing_bench]
                         raise FuyaoApiError(
                             f"本轮在线同步未采集到目标交易日 {expected_trade_date} 完整核心数据"
-                            f"（{', '.join(missing_fresh)}），拒绝复用历史缓存"
+                            f"（{', '.join(all_miss)}），拒绝复用历史缓存"
                         )
 
                     if not args.skip_futu and not args.no_futu:
