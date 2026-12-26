@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "pool_config": "config/watch_pool.json",
+  "default_initial_cash": 200000.0,
+  "fee_rules": {
+    "commission_rate": 0.00025,
+    "min_commission": 5.0,
+    "sell_stamp_duty_rate": 0.0005,
+    "transfer_fee_rate": 0.00001
+  },
+  "risk_limits": {
+    "max_single_weight_pct": 40.0,
+    "min_single_weight_pct": 10.0,
+    "max_allowed_single_weight_pct": 50.0,
+    "enforce_t_plus_1": true,
+    "auto_stop_loss": true
+  },
+  "watchlist_limits": {
+    "max_personal_codes_per_account": 5,
+    "max_total_pool_codes": 15
+  },
+  "accounts": [
+    {
+      "account_id": "deyong_daily",
+      "display_name": "德勇-日线模拟盘",
+      "owner": "deyong",
+      "track": "A_daily",
+      "initial_cash": 200000.0,
+      "start_date": "2026-12-25",
+      "enabled": true,
+      "description": "日线短波段策略对照账户（每日盘后出指令，次日真实OHLC客观撮合）"
+    },
+    {
+      "account_id": "liuhongjing_daily",
+      "display_name": "刘红景-日线模拟盘",
+      "owner": "liuhongjing",
+      "track": "A_daily",
+      "initial_cash": 200000.0,
+      "start_date": "2026-12-25",
+      "enabled": true,
+      "description": "刘红景日线短波段策略对照账户（共用同一数据源与撮合规则）"
+    },
+    {
+      "account_id": "xukai_daily",
+      "display_name": "xukai-日线模拟盘",
+      "owner": "xukai",
+      "track": "A_daily",
+      "initial_cash": 200000.0,
+      "start_date": "2026-12-25",
+      "enabled": true,
+      "description": "xukai 日线短波段策略对照账户（共用同一数据源与撮合规则）"
+    }
+  ],
+  "benchmarks": [
+    {
+      "benchmark_id": "benchmark_equal",
+      "display_name": "基准-监控池等权持有",
+      "type": "equal_weight_pool",
+      "initial_cash": 200000.0
+    },
+    {
+      "benchmark_id": "benchmark_hs300",
+      "display_name": "基准-沪深300指数",
+      "type": "index",
+      "thscode": "000300.SH",
+      "initial_cash": 200000.0
+    }
+  ]
+}

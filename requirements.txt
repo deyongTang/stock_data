@@ -2,6 +2,7 @@
 requests
 pandas
 scipy
+openpyxl>=3.1.0
 
 # 可选：富途牛牛 OpenAPI 私钥签名增量补充
 cryptography

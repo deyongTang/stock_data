@@ -290,7 +290,7 @@ def sync_release_to_gdrive_dir(
     force: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """将已验签 Markdown 报告原子同步至本地 Google Drive 桌面目录（日期归档 + fixed latest）。"""
+    """将已验签 Markdown 报告原子同步至本地 Google Drive 桌面目录（月度冷归档 archive/YYYY-MM/ + 根目录最新热指针）。"""
     target_dir = Path(sync_dir).expanduser()
     if not target_dir.is_dir() and not target_dir.parent.is_dir():
         raise DeliveryError(
@@ -298,7 +298,8 @@ def sync_release_to_gdrive_dir(
         )
 
     date_tag = release["as_of"].replace("-", "")
-    dated_path = target_dir / f"stock_analysis_report_{date_tag}.md"
+    archive_dir = target_dir / "archive" / release["as_of"][:7]
+    dated_path = archive_dir / f"stock_analysis_report_{date_tag}.md"
     latest_path = target_dir / "stock_analysis_report_latest.md"
     eff_state_path = state_path or default_delivery_state_path()
 

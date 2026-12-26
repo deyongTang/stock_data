@@ -184,11 +184,13 @@ class TestProdDelivery(unittest.TestCase):
             self.assertEqual(dry["status"], "dry_run")
             self.assertFalse(gd_dir.exists())
 
-            # Real sync creates dated + latest copies with exact bytes
+            # Real sync creates monthly archive dated copy + root latest copy with exact bytes
             res1 = sync_release_to_gdrive_dir(rel, gd_dir, state_path=state_path)
             self.assertEqual(res1["status"], "synced")
-            dated = gd_dir / "stock_analysis_report_20261225.md"
+            dated = gd_dir / "archive" / "2026-12" / "stock_analysis_report_20261225.md"
             latest = gd_dir / "stock_analysis_report_latest.md"
+            self.assertTrue(dated.is_file())
+            self.assertFalse((gd_dir / "stock_analysis_report_20261225.md").exists())
             self.assertEqual(dated.read_bytes(), rel["md_bytes"])
             self.assertEqual(latest.read_bytes(), rel["md_bytes"])
 
