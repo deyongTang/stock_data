@@ -213,7 +213,8 @@ class TestPaperExcel(unittest.TestCase):
             self.assertIn("VLOOKUP(A9,'最新行情'!$A$2:$E$100,2,FALSE)", ws_w["B9"].value)
             self.assertIn("SUMIFS('配置与自选'!$H$7:$H$36,'配置与自选'!$G$7:$G$36,A9)", ws_w["C9"].value)
             self.assertIn("VLOOKUP(A9,'最新行情'!$A$2:$E$100,3,FALSE)", ws_w["F9"].value)
-            # Check dropdown DataValidation on 配置与自选!C7:C36
+            # Check dropdown DataValidation on 配置与自选!C7:C36 and General format on B3
+            self.assertEqual(ws_cfg["B3"].number_format, "General")
             self.assertEqual(ws_cfg["C6"].value, "操作状态(下拉)")
             self.assertEqual(ws_cfg["E6"].value, "备注(选填)")
             self.assertEqual(ws_cfg["G6"].value, "期初持仓代码(6位)")
@@ -516,8 +517,9 @@ class TestPaperExcel(unittest.TestCase):
             self.assertEqual(sell_status, "filled")
             conn.close()
 
-            # Verify portfolio_latest.md LLM block includes 禁买约束
+            # Verify portfolio_latest.md LLM block includes 禁买约束 & 启用自选股明细
             port_md = (out / "accounts" / "deyong_daily" / "portfolio_latest.md").read_text(encoding="utf-8")
+            self.assertIn("启用自选股（仅针对以下标的决策）：300750 宁德时代", port_md)
             self.assertIn("禁买约束（仅许持有/卖出）", port_md)
             self.assertIn("601225(只卖不买)", port_md)
             self.assertIn("002050(已暂停)", port_md)

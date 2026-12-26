@@ -398,10 +398,13 @@ def _render_account_portfolio(
 
     max_wt = eff_max_wt
     llm_holdings = "；".join(held_lines_for_llm) if held_lines_for_llm else "空仓（0 股）"
+    wl_names_map = market.get("names") or {}
+    enabled_wl_str = "、".join(f"{c} {wl_names_map.get(c, c)}" for c in eff_wl) if eff_wl else "无"
     llm_block = [
         "[我的当前持仓与可用资金]",
         f"- 持仓明细：{llm_holdings}",
         f"- 可用现金 / 总资产 / 单股上限：可用现金 ¥{cash:,.2f}，总资产 ¥{total_equity:,.2f}，单股上限 {max_wt:.0f}%",
+        f"- 启用自选股（仅针对以下标的决策）：{enabled_wl_str}",
     ]
     if no_buy_tags:
         nb_str = "，".join(f"{c}({tag})" for c, tag in sorted(no_buy_tags.items()))

@@ -434,7 +434,7 @@ def export_account_excel(
     ws_cfg["A3"].font = _FONT_LABEL
     ws_cfg["A3"].fill = _FILL_SUBHEADER
     ws_cfg["B3"] = round(eff_max_wt, 2)
-    ws_cfg["B3"].number_format = '0.##'
+    ws_cfg["B3"].number_format = 'General'
     ws_cfg["B3"].fill = _FILL_EDIT
     ws_cfg["C3"] = "账户ID"
     ws_cfg["C3"].font = _FONT_LABEL
