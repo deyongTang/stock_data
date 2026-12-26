@@ -4,28 +4,45 @@
 
 ## 文档分类
 
-- `architecture/`：总体架构、数据模型、模块边界和目录规范
-- `plans/`：项目计划、重构计划和阶段任务
-- `operations/`：运行手册、定时任务、数据源和故障处理
+- `academy/`：**【金融实战学院】** 跟着本项目真实数据表、公式与实盘案例系统学习金融与量化投研
+- `architecture/`：总体架构、三库数据模型、模块边界和目录规范
+- `operations/`：数据管线、模拟盘与复盘运维手册、定时任务与故障处理
+- `decisions/`：重要架构决策记录（ADR）
+- `plans/`：战略规划、阶段里程碑与执行任务
+- `reviews/`：强模型横评、架构验收与审计记录
 - `research/`：因子定义、回测方法和模型评估口径
 - `governance/`：角色分工、模型选型、成本和发布规则
-- `decisions/`：重要架构决策记录（ADR）
-- `reviews/`：研发评审、架构拍板和交接记录
 
-## 当前文档
+---
 
-### 当前生产主线（2026-12 同花顺扶摇单一权威源）
+## 一、实战金融学习专栏（`docs/academy/`）
 
-- [v2 后续分阶段开发执行计划（M1–M4）](plans/v2-execution-plan-2026-12.md)
-- [系统核心架构与设计图（5张 Mermaid 图）](architecture/system-design.md)
-- [仓库目录说明（2026-12 整理基线）](architecture/repository-layout.md)
-- [2026-12-22 战略讨论纪要、核心共识与双线对照实验规划](plans/llm-advisor-roadmap-2026-12.md)
+> 面向希望通过本项目**边实战、边掌握专业金融与量化技能**的开发者与投资者；每一讲均直接锚定本项目的真实库表、代码逻辑与实盘数据案例。
+
+- **[00 · 4 周学习路线图与高频金融术语词典](academy/00-roadmap-and-glossary.md)**
+- **[第 1 讲：A 股交易微观结构、税费与除权除息复式记账](academy/01-ashare-trading-and-accounting.md)**
+- **[第 2 讲：三大财报排雷与多维估值方法（含实盘个股拆解）](academy/02-financials-and-valuation.md)**
+- **[第 3 讲：ETF、QDII 折溢价陷阱与跨资产大类配置](academy/03-etf-and-asset-allocation.md)**
+- **[第 4 讲：主力资金流、筹码分布、A+H 溢价与市场情绪](academy/04-capital-chips-and-sentiment.md)**
+- **[第 5 讲：组合风控、绩效归因与量化/AI 交易四大防骗铁律](academy/05-risk-attribution-and-quant-traps.md)**
+
+---
+
+## 二、当前生产主线文档（M0–M5 全量基线，2026-12）
+
+- [系统核心架构与设计图（三库 37 表 + 6 张 Mermaid 图）](architecture/system-design.md)
+- [多账户模拟盘、在线 Excel 配置与周度复盘运维指南](operations/paper-trading-and-review-guide.md)
+- [同花顺扶摇生产级双源数据管线运行与验收手册](operations/fuyao-production-pipeline.md)
+- [仓库目录说明](architecture/repository-layout.md)
 - [ADR-0006：同花顺扶摇单一权威源、物理隔离生产库与自包含投研底稿](decisions/ADR-0006-fuyao-single-source-and-llm-dossier.md)
-- [同花顺扶摇生产级数据管线运行与验收手册](operations/fuyao-production-pipeline.md)
+- [v2/v3 后续分阶段开发执行计划（M1–M4）](plans/v2-execution-plan-2026-12.md)
+- [2026-12-22 战略讨论纪要、核心共识与双线对照实验规划](plans/llm-advisor-roadmap-2026-12.md)
 - [2026-12 强模型投研能力横评、三份原报告归档与底稿 v2 蓝图](reviews/2026-12-model-benchmark/README.md)
 - [2026-12-22 强模型分析报告存档与底稿审查记录（GPT 6.3 Astra）](reviews/2026-12-22-gpt63-astra-analysis-and-audit.md)
 
-### 历史演进与归档文档
+---
+
+## 三、历史演进与归档文档
 
 - [项目北极星：大模型股票交易系统目标与实施路径](plans/llm-trading-north-star.md)
 - [代码结构与仓库重组计划](plans/repository-reorganization.md)
@@ -45,15 +62,14 @@
 - [P0-04 研发评审与架构拍板记录](reviews/P0-04-研发评审稿-v2.md)
 - [P0-04 研发交付与生产副本验收](reviews/P0-04-研发交付与副本验收.md)
 - [P0-04 架构验收结论](reviews/P0-04-架构验收结论.md)
-- [P0-05A 架构独立验收结论](reviews/P0-05A-架构验收结论.md)
-- [P0-05A 返修后架构独立验收结论](reviews/P0-05A-返修后架构验收结论.md)
+- [P0-05A 架构验收结论](reviews/P0-05A-架构验收结论.md)
+- [P0-05A 返修后架构验收结论](reviews/P0-05A-返修后架构验收结论.md)
 - [P0-05A 生产发布记录](reviews/P0-05A-生产发布记录.md)
 - [数据库备份与迁移操作手册](operations/database-backup-and-migrations.md)
 - [热门池每日调度](operations/hot-pool-daily-scheduler.md)
 - [Codex 大模型评级运行手册](operations/codex-rating-operations.md)
 - [使用指南](operations/user-guide.md)
 - [模型选型建议](governance/model-selection.md)
-- [仓库目录说明](architecture/repository-layout.md)
 - [ADR-0001：Python 包布局](decisions/ADR-0001-python-package-layout.md)
 - [ADR-0002：评级日采用严格时间截面对齐](decisions/ADR-0002-point-in-time-rating-date.md)
 - [ADR-0003：日线行情字段组血缘](decisions/ADR-0003-daily-quote-lineage.md)
