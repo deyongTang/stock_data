@@ -49,9 +49,28 @@ const validated = bridge.validateOrderPayload(extracted, bridge.CONFIG.ACCOUNTS)
 assert.equal(validated.decisions[0].code, '688825');
 assert.equal(validated.account_id, 'deyong_daily');
 
-// 2. Raw JSON fallback
+// 2. Raw JSON fallback + Google Docs native code-block chip (\uec03...\uec02) + bare JSON after prose with stray quote
 const raw = bridge.extractOrderJsonFromText('  {{ "as_of": "2026-12-25", "decisions": [] }}  ');
 assert.equal(raw.as_of, '2026-12-25');
+
+const gdocChip = '三、标准交易指令\\n\\uec03' + JSON.stringify({{
+  account_id: 'deyong_daily',
+  as_of: '2026-12-28',
+  track: 'A_daily',
+  decisions: [{{ code: '600036', action: '买入建仓', trigger_price_low: 43.7, trigger_price_high: 44.25, target_weight_pct: 20 }}],
+}}, null, 2) + '\\n\\uec02';
+const chipParsed = bridge.validateOrderPayload(bridge.extractOrderJsonFromText(gdocChip), bridge.CONFIG.ACCOUNTS, 'A_daily');
+assert.equal(chipParsed.account_id, 'deyong_daily');
+assert.equal(chipParsed.as_of, '2026-12-28');
+assert.equal(chipParsed.decisions[0].code, '600036');
+
+const bareWithStrayQuote = '说明：“未闭合英文引号" 干扰文本\\n' + JSON.stringify({{
+  account_id: 'deyong_daily',
+  as_of: '2026-12-28',
+  decisions: [{{ code: '601225', action: '观望不动' }}],
+}});
+const bareParsed = bridge.validateOrderPayload(bridge.extractOrderJsonFromText(bareWithStrayQuote), bridge.CONFIG.ACCOUNTS, 'A_daily');
+assert.equal(bareParsed.decisions[0].code, '601225');
 
 // 3. Reject invalid JSON / NaN / bad calendar date / duplicate code / invalid action
 assert.throws(() => bridge.extractOrderJsonFromText('```json\\n{{"as_of":"2026-12-25","x":NaN,"decisions":[]}}\\n```'));

@@ -130,6 +130,7 @@ function extractOrderJsonFromText(text) {
     throw new Error("文本内容为空");
   }
 
+  // 优先级 1：标准 Markdown ```json 代码块（取最后一个有效块）
   const blocks = [];
   const re = new RegExp(_FENCE_RE.source, _FENCE_RE.flags);
   let match;
@@ -157,6 +158,33 @@ function extractOrderJsonFromText(text) {
     }
   }
 
+  // 优先级 2：Google Docs 原生代码块芯片（\uec03 ... \uec02），取最后一个有效块
+  const chipBlocks = [];
+  const chipRe = /\uec03([\s\S]*?)\uec02/g;
+  let chipMatch;
+  while ((chipMatch = chipRe.exec(clean)) !== null) {
+    chipBlocks.push(chipMatch[1]);
+  }
+  for (let c = chipBlocks.length - 1; c >= 0; c--) {
+    const candidate = chipBlocks[c].trim();
+    if (!candidate) continue;
+    try {
+      const parsed = JSON.parse(candidate);
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed) &&
+        Object.prototype.hasOwnProperty.call(parsed, "as_of") &&
+        Array.isArray(parsed.decisions)
+      ) {
+        return parsed;
+      }
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  // 优先级 3：纯 JSON 文本（整份文件即 JSON 对象）
   const stripped = clean.trim();
   if (stripped.startsWith("{")) {
     try {
@@ -173,6 +201,68 @@ function extractOrderJsonFromText(text) {
       throw new Error("JSON 对象缺少 as_of 或 decisions 数组");
     } catch (err) {
       throw new Error("JSON 解析失败：" + (err && err.message ? err.message : String(err)));
+    }
+  }
+
+  // 优先级 4：弹性兜底（从后往前扫描行首/空白后的裸 `{...}` 平衡花括号 JSON 对象）
+  const starts = [];
+  for (let p = 0; p < clean.length; p++) {
+    if (clean[p] === "{" && (p === 0 || /[\s\uec03]/.test(clean[p - 1]))) {
+      starts.push(p);
+    }
+  }
+  for (let s = starts.length - 1; s >= 0; s--) {
+    const start = starts[s];
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    let end = -1;
+    let aborted = false;
+    for (let j = start; j < clean.length; j++) {
+      const ch = clean[j];
+      if (inStr) {
+        if (esc) {
+          esc = false;
+        } else if (ch === "\\") {
+          esc = true;
+        } else if (ch === '"') {
+          inStr = false;
+        } else if (ch === "\n") {
+          aborted = true;
+          break;
+        }
+      } else {
+        if (ch === '"') {
+          inStr = true;
+        } else if (ch === "{") {
+          depth++;
+        } else if (ch === "}") {
+          depth--;
+          if (depth === 0) {
+            end = j;
+            break;
+          }
+        }
+      }
+    }
+    if (aborted || end === -1) continue;
+    const slice = clean.slice(start, end + 1);
+    if (slice.indexOf('"as_of"') === -1 || slice.indexOf('"decisions"') === -1) {
+      continue;
+    }
+    try {
+      const parsed = JSON.parse(slice);
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed) &&
+        Object.prototype.hasOwnProperty.call(parsed, "as_of") &&
+        Array.isArray(parsed.decisions)
+      ) {
+        return parsed;
+      }
+    } catch (err) {
+      lastErr = err;
     }
   }
 
@@ -1506,7 +1596,7 @@ function _archiveReviewReport(reviewsFolder, isoDate, rawText, subject, sourceDe
   if (!isValidIsoDate(isoDate)) {
     throw new Error("非法复盘日期：" + String(isoDate));
   }
-  const cleanText = sanitizeDocText(rawText || "").trim();
+  const cleanText = sanitizeDocText(rawText || "").replace(/[\uec02\uec03]/g, "").trim();
   if (!cleanText) {
     throw new Error("复盘报告正文为空");
   }
