@@ -122,6 +122,7 @@ stock_data/
 │   ├── PROMPT_模拟盘通用提示词.md             # ChatGPT / Gemini 通用多账户执行提示词（v1.1）
 │   ├── weekly_review_prompt.md              # 七节红队复盘、经验台账与月度升级评估提示词
 │   ├── PARTNER_GUIDE.md                     # 合作伙伴 Google Drive 在线 Excel 使用指南
+│   ├── SCHEDULED_TASKS.md                   # 全员 Gemini / ChatGPT 定时任务调度口令清单
 │   └── stock_analysis_{daily,weekly}_prompt.md # A/B 双轨深度研报提示词
 ├── deploy/
 │   ├── launchd/

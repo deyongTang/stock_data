@@ -19,6 +19,7 @@ _PROMPT_FILES = (
     "weekly_review_prompt.md",
     "PROMPT_模拟盘通用提示词.md",
     "PARTNER_GUIDE.md",
+    "SCHEDULED_TASKS.md",
     "stock_analysis_daily_prompt.md",
     "stock_analysis_weekly_prompt.md",
     "stock_analysis_prompt.md",
