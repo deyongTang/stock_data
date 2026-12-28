@@ -38,6 +38,10 @@ const CONFIG = {
   TIMEZONE: "Asia/Shanghai",
   ADMIN_ALERT_EMAIL: "",
   MISSING_ALERT_HOUR_SHANGHAI: 8,
+  REVIEWS_SUBPATH: ["paper_trading", "reviews"],
+  REVIEW_GMAIL_SEARCH_QUERY: 'subject:"[REVIEW]" -label:stock_reviews_processed newer_than:14d',
+  PROCESSED_REVIEW_GMAIL_LABEL: "stock_reviews_processed",
+  ERROR_REVIEW_GMAIL_LABEL: "stock_reviews_error",
 };
 
 const VALID_ACTIONS = [
@@ -55,6 +59,8 @@ const _BRIEF_DATE_RE = /数据交易日\*{0,2}[：:]\s*`?(\d{4}-\d{2}-\d{2})`?/;
 const _FENCE_RE = /```(?:json)?\s*([\s\S]*?)```/gi;
 const _FILENAME_ORDER_RE = /^ORDER_([a-zA-Z0-9_-]+)_(\d{8})(?:[^a-zA-Z0-9].*)?$/i;
 const _SUBJECT_ORDER_RE = /\[ORDER\]\s*\[([a-zA-Z0-9_-]+)\]/i;
+const _FILENAME_REVIEW_RE = /^REVIEW_(\d{8})(?:[^a-zA-Z0-9].*)?$/i;
+const _SUBJECT_REVIEW_RE = /\[REVIEW\]\s*\[(\d{4}-\d{2}-\d{2})\]/i;
 const _EMAIL_ANGLE_RE = /<([^<>@\s]+@[^<>@\s]+)>/;
 const _EMAIL_PLAIN_RE = /([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/;
 
@@ -357,6 +363,101 @@ function hasExistingOrderForDate(existingFiles, targetAsOf) {
   return false;
 }
 
+/**
+ * 从复盘 Google Doc 文件名解析 REVIEW_YYYYMMDD 约定。
+ */
+function parseReviewFromFilename(filename) {
+  if (typeof filename !== "string") return null;
+  const m = _FILENAME_REVIEW_RE.exec(filename.trim());
+  if (!m) return null;
+  const dateTag = m[1];
+  const isoDate = dateTag.slice(0, 4) + "-" + dateTag.slice(4, 6) + "-" + dateTag.slice(6, 8);
+  if (!isValidIsoDate(isoDate)) return null;
+  return { dateTag: dateTag, isoDate: isoDate };
+}
+
+/**
+ * 从邮件标题解析 [REVIEW][YYYY-MM-DD] 日期。
+ */
+function parseReviewFromSubject(subject) {
+  if (typeof subject !== "string") return null;
+  const m = _SUBJECT_REVIEW_RE.exec(subject);
+  if (!m) return null;
+  return isValidIsoDate(m[1]) ? m[1] : null;
+}
+
+/**
+ * 从红队复盘 Markdown 第四节「经验沉淀条目」提取最多 5 条经验条目。
+ */
+function extractLessonsFromReview(mdText) {
+  const clean = sanitizeDocText(mdText || "");
+  if (!clean.trim()) return [];
+  const headingMatch = /^###\s*四[、.][^\n]*$/m.exec(clean);
+  if (!headingMatch) return [];
+  const afterStart = headingMatch.index + headingMatch[0].length;
+  const rest = clean.slice(afterStart);
+  const nextHeading = /^###\s*/m.exec(rest);
+  const section = (nextHeading ? rest.slice(0, nextHeading.index) : rest).trim();
+  if (!section) return [];
+
+  const lines = section.split("\n");
+  const tagged = [];
+  const bullets = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    if (/^[-*•]?\s*\[[^\]]+\].+/.test(line)) {
+      tagged.push(line.replace(/^[-*•]\s*/, "").trim());
+    } else if (/^[-*]\s+.+/.test(line)) {
+      bullets.push(line.replace(/^[-*]\s*/, "").trim());
+    }
+  }
+  return (tagged.length > 0 ? tagged : bullets).slice(0, 5);
+}
+
+/**
+ * 检测复盘报告或邮件标题是否包含月度版本升级提案标记。
+ */
+function hasUpgradeProposal(mdText, subject) {
+  if (typeof subject === "string" && /\[UPGRADE_PROPOSAL\]/i.test(subject)) {
+    return true;
+  }
+  if (typeof mdText === "string") {
+    if (/【月度提案[：:]\s*建议升级】/.test(mdText) || /建议升级版本/.test(mdText)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 幂等追加本周经验沉淀条目至 redteam_lessons_ledger.md（按日期章节去重）。
+ */
+function appendLessonsToLedger(existingLedgerText, reviewIsoDate, lessons) {
+  const existingRaw = typeof existingLedgerText === "string" ? existingLedgerText : "";
+  if (!isValidIsoDate(reviewIsoDate) || !Array.isArray(lessons) || lessons.length === 0) {
+    return { changed: false, content: existingRaw };
+  }
+  const existing = sanitizeDocText(existingRaw).trim();
+  if (existing.indexOf("## " + reviewIsoDate) !== -1) {
+    return { changed: false, content: existing + "\n" };
+  }
+  const header = "# 模拟盘红队复盘经验台账（自动归档，供月度进化评估）";
+  const base = existing || header;
+  const blockLines = ["## " + reviewIsoDate];
+  for (let i = 0; i < lessons.length; i++) {
+    const item = String(lessons[i] || "").trim();
+    if (item) blockLines.push("- " + item);
+  }
+  if (blockLines.length === 1) {
+    return { changed: false, content: base + "\n" };
+  }
+  return {
+    changed: true,
+    content: base + "\n\n" + blockLines.join("\n") + "\n",
+  };
+}
+
 // ============================================================================
 // GAS 编排层（DriveApp / DocumentApp / GmailApp / MailApp / ScriptApp）
 // ============================================================================
@@ -607,6 +708,8 @@ function runOrderBridgeInternal(options) {
     skipped: [],
     errors: [],
     missingAlerts: [],
+    reviewsArchived: [],
+    upgradeProposals: [],
   };
 
   const rootFolder = _getRootFolder();
@@ -791,6 +894,9 @@ function runOrderBridgeInternal(options) {
     }
   }
 
+  // 通道 D：红队周度复盘报告自动归档与经验台账沉淀（Drive Google Doc + Gmail [REVIEW]）
+  _runReviewBridge(rootFolder, alerts, summary, dryRun);
+
   // 盘前缺单巡检（仅北京时间工作日 08:xx 触发）
   const missingAlerts = checkMissingDailyOrders(rootFolder, accountStateMap, dryRun);
   if (missingAlerts.length > 0) {
@@ -802,9 +908,7 @@ function runOrderBridgeInternal(options) {
 
   // 统一发送单封汇总告警邮件（正常且无缺单时完全静默）
   if (alerts.length > 0 && !dryRun) {
-    const recipient = (CONFIG.ADMIN_ALERT_EMAIL && CONFIG.ADMIN_ALERT_EMAIL.trim())
-      ? CONFIG.ADMIN_ALERT_EMAIL.trim()
-      : Session.getEffectiveUser().getEmail();
+    const recipient = _getAlertRecipient();
     if (recipient) {
       const mailSubject = "[模拟盘订单桥接告警] " + summary.timestamp + "（" + alerts.length + " 条）";
       const mailBody = alerts.join("\n") + "\n\n本次已写入：" + (summary.written.join(", ") || "无");
@@ -813,6 +917,211 @@ function runOrderBridgeInternal(options) {
   }
 
   return summary;
+}
+
+function _getAlertRecipient() {
+  if (CONFIG.ADMIN_ALERT_EMAIL && CONFIG.ADMIN_ALERT_EMAIL.trim()) {
+    return CONFIG.ADMIN_ALERT_EMAIL.trim();
+  }
+  return Session.getEffectiveUser().getEmail();
+}
+
+function _getReviewsFolder(rootFolder, createIfMissing) {
+  let cur = rootFolder;
+  for (let i = 0; i < CONFIG.REVIEWS_SUBPATH.length; i++) {
+    const next = _getChildFolder(cur, CONFIG.REVIEWS_SUBPATH[i], createIfMissing);
+    if (!next) return null;
+    cur = next;
+  }
+  return cur;
+}
+
+function _upsertTextFile(folder, filename, content, dryRun) {
+  const it = folder.getFilesByName(filename);
+  while (it.hasNext()) {
+    const f = it.next();
+    if (f.getMimeType() === MimeType.GOOGLE_DOCS || f.getMimeType() === MimeType.GOOGLE_SHEETS) {
+      continue;
+    }
+    if (!dryRun) {
+      f.setContent(content);
+    }
+    return { created: false, file: f };
+  }
+  if (!dryRun) {
+    const created = folder.createFile(filename, content, MimeType.PLAIN_TEXT);
+    return { created: true, file: created };
+  }
+  return { created: true, file: null };
+}
+
+function _archiveReviewReport(reviewsFolder, isoDate, rawText, subject, sourceDesc, summary, dryRun) {
+  if (!isValidIsoDate(isoDate)) {
+    throw new Error("非法复盘日期：" + String(isoDate));
+  }
+  const cleanText = sanitizeDocText(rawText || "").trim();
+  if (!cleanText) {
+    throw new Error("复盘报告正文为空");
+  }
+  const body = cleanText + "\n";
+  const dateTag = isoDate.replace(/-/g, "");
+  const datedFilename = "redteam_" + dateTag + ".md";
+
+  let datedExists = false;
+  const exIt = reviewsFolder.getFilesByName(datedFilename);
+  while (exIt.hasNext()) {
+    const ef = exIt.next();
+    if (ef.getMimeType() !== MimeType.GOOGLE_DOCS && ef.getMimeType() !== MimeType.GOOGLE_SHEETS) {
+      datedExists = true;
+      break;
+    }
+  }
+  if (!datedExists) {
+    if (!dryRun) {
+      reviewsFolder.createFile(datedFilename, body, MimeType.PLAIN_TEXT);
+    }
+    summary.reviewsArchived.push(datedFilename);
+    Logger.log(
+      (dryRun ? "[DRY-RUN] 将归档复盘 " : "[已归档复盘] ") +
+        datedFilename +
+        "（来源：" +
+        sourceDesc +
+        "）"
+    );
+  }
+  _upsertTextFile(reviewsFolder, "redteam_latest.md", body, dryRun);
+
+  const lessons = extractLessonsFromReview(cleanText);
+  if (lessons.length > 0) {
+    let existingLedger = "";
+    const ledIt = reviewsFolder.getFilesByName("redteam_lessons_ledger.md");
+    while (ledIt.hasNext()) {
+      const lf = ledIt.next();
+      if (lf.getMimeType() !== MimeType.GOOGLE_DOCS && lf.getMimeType() !== MimeType.GOOGLE_SHEETS) {
+        existingLedger = lf.getBlob().getDataAsString("UTF-8");
+        break;
+      }
+    }
+    const updated = appendLessonsToLedger(existingLedger, isoDate, lessons);
+    if (updated.changed) {
+      _upsertTextFile(reviewsFolder, "redteam_lessons_ledger.md", updated.content, dryRun);
+      Logger.log(
+        (dryRun ? "[DRY-RUN] 将追加经验台账 " : "[已追加经验台账] ") +
+          isoDate +
+          "（" +
+          lessons.length +
+          " 条）"
+      );
+    }
+  }
+
+  if (hasUpgradeProposal(cleanText, subject)) {
+    summary.upgradeProposals.push(isoDate + " (" + sourceDesc + ")");
+    if (!dryRun) {
+      const recipient = _getAlertRecipient();
+      if (recipient) {
+        const pSubject = "[模拟盘月度升级提案] " + isoDate + "（待你拍板）";
+        const pBody =
+          "系统在最新红队复盘中检测到【月度升级提案】，未自动修改任何现行交易提示词。\n" +
+          "来源：" + sourceDesc + "\n" +
+          "已归档至 Google Drive：paper_trading/reviews/" + datedFilename + "\n\n" +
+          "若你认可升级，请在 Antigravity 中说「按本月提案升级 Skill 版本」。\n\n" +
+          "—— 报告摘要 ——\n" +
+          cleanText.slice(0, 3000);
+        MailApp.sendEmail(recipient, pSubject, pBody);
+      }
+    }
+  }
+}
+
+function _runReviewBridge(rootFolder, alerts, summary, dryRun) {
+  const reviewsFolder = _getReviewsFolder(rootFolder, !dryRun);
+  if (!reviewsFolder) return;
+
+  // 复盘通道 B：reviews/、stock_data_reports/ 根目录及 My Drive 根目录中的 REVIEW_YYYYMMDD* Google Doc
+  const searchFolders = [reviewsFolder, rootFolder, DriveApp.getRootFolder()];
+  const seenDocIds = {};
+  for (let r = 0; r < searchFolders.length; r++) {
+    const fit = searchFolders[r].getFilesByType(MimeType.GOOGLE_DOCS);
+    while (fit.hasNext()) {
+      const f = fit.next();
+      const fid = f.getId();
+      if (seenDocIds[fid]) continue;
+      const meta = parseReviewFromFilename(f.getName());
+      if (!meta) continue;
+      seenDocIds[fid] = true;
+      try {
+        const rawText = DocumentApp.openById(fid).getBody().getText();
+        _archiveReviewReport(
+          reviewsFolder,
+          meta.isoDate,
+          rawText,
+          f.getName(),
+          "gdoc:" + f.getName(),
+          summary,
+          dryRun
+        );
+        if (!dryRun) {
+          const procDir = _getChildFolder(reviewsFolder, "processed_gdocs", true);
+          f.moveTo(procDir);
+        }
+      } catch (err) {
+        const msg = "复盘 Google Doc 处理失败 [" + f.getName() + "]：" + (err && err.message ? err.message : String(err));
+        alerts.push(msg);
+        summary.errors.push(msg);
+        Logger.log(msg);
+        if (!dryRun) {
+          const failDir = _getChildFolder(reviewsFolder, "failed_gdocs", true);
+          f.moveTo(failDir);
+        }
+      }
+    }
+  }
+
+  // 复盘通道 C：Gmail [REVIEW] 邮件自动归档与台账沉淀
+  const processedRevLabel = dryRun ? null : _getOrCreateLabel(CONFIG.PROCESSED_REVIEW_GMAIL_LABEL);
+  const errorRevLabel = dryRun ? null : _getOrCreateLabel(CONFIG.ERROR_REVIEW_GMAIL_LABEL);
+  const threads = GmailApp.search(CONFIG.REVIEW_GMAIL_SEARCH_QUERY, 0, 20);
+  for (let t = 0; t < threads.length; t++) {
+    const thread = threads[t];
+    const messages = thread.getMessages();
+    let handled = false;
+    let failed = false;
+    for (let m = messages.length - 1; m >= 0; m--) {
+      const msg = messages[m];
+      const bodyText = msg.getPlainBody() || "";
+      if (!bodyText.trim()) continue;
+      const subject = msg.getSubject() || "";
+      const isoDate =
+        parseReviewFromSubject(subject) ||
+        Utilities.formatDate(msg.getDate(), CONFIG.TIMEZONE, "yyyy-MM-dd");
+      try {
+        _archiveReviewReport(
+          reviewsFolder,
+          isoDate,
+          bodyText,
+          subject,
+          "gmail:" + subject,
+          summary,
+          dryRun
+        );
+        handled = true;
+      } catch (err) {
+        const eMsg = "Gmail 复盘归档失败 [" + subject + "]：" + (err && err.message ? err.message : String(err));
+        alerts.push(eMsg);
+        summary.errors.push(eMsg);
+        failed = true;
+      }
+      break;
+    }
+    if (!dryRun) {
+      if (handled) {
+        thread.addLabel(processedRevLabel);
+      } else if (failed) {
+        thread.addLabel(errorRevLabel);
+      }
+    }
+  }
 }
 
 // Node.js 单元测试兼容导出（Google Apps Script V8 运行时下自动跳过）
@@ -831,5 +1140,10 @@ if (typeof module !== "undefined" && module.exports) {
     resolveTargetAccountId,
     extractLatestBriefDate,
     hasExistingOrderForDate,
+    parseReviewFromFilename,
+    parseReviewFromSubject,
+    extractLessonsFromReview,
+    hasUpgradeProposal,
+    appendLessonsToLedger,
   };
 }

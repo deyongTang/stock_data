@@ -2,23 +2,25 @@
 
 - **状态**：现行生产运维手册（M3 + M4 + M5）
 - **负责人**：总工程师（Antigravity）
-- **最后更新**：2026-12-26
+- **最后更新**：2026-12-28
 - **关联文档**：
   - [系统核心架构与设计图](../architecture/system-design.md)
+  - [零 API Token 全自动模拟盘与红队复盘部署指南](zero-api-auto-trading-setup.md)
   - [生产级双源数据管线运行与验收手册](fuyao-production-pipeline.md)
   - [合作伙伴极简上手指南](../../prompts/PARTNER_GUIDE.md)
 
 ---
 
-## 一、日常运行节奏（零人工值守闭环）
+## 一、日常运行节奏（零 API Token 全自动闭环）
 
 | 时间（Asia/Shanghai） | 执行主体 | 动作与产物 |
 | :--- | :--- | :--- |
 | **工作日 19:00** | 本机 macOS `launchd` (`run_fuyao_daily.zsh`) | ① 同步云盘各账户 Excel 自选 → ② 同步个股 v3 底稿（含单股停牌隔离）→ ③ 同步 8 只 ETF 底稿（含 QDII 折溢价）→ ④ 模拟盘次日 OHLC 撮合 + 除权除息 + 导出 5-Sheet Excel → ⑤ SQLite 本地热备 → ⑥ 周五生成周度复盘 → ⑦ 云盘冷热分离投递与邮件分发 → ⑧ 巡检密钥有效期（任一环节异常自动发 `[告警]` 邮件） |
-| **工作日 19:30** | Gemini / ChatGPT 定时任务（A 线个股） | 读取根目录 `stock_analysis_report_latest.md` + 本账户 `portfolio_latest.md`，输出次日 JSON 指令落入 `orders_inbox/order_YYYYMMDD.json` |
-| **每周五 19:40** | Gemini / ChatGPT 定时任务（B 线周股 / C 线 ETF） | 读取个股或 `etf_allocation_report_latest.md` + 对应账户持仓，输出未来 1–4 周配置单 |
+| **工作日 20:00** | Gemini / ChatGPT 定时任务（A 线 `deyong_daily`） | 直读 Drive `prompts/SKILL.md` + `stock_analysis_report_latest.md` + 本账户 `portfolio_latest.md`，输出带 `account_id` 的次日 JSON 指令并自动投递至 Drive / Gmail |
+| **每周五 20:00** | Gemini / ChatGPT 定时任务（B 线 `deyong_weekly` / C 线 `deyong_etf_weekly`） | 直读对应 `SKILL*.md` + 最新底稿与账户持仓，输出未来 1–4 周配置单（5 日窗口续挂 + 持有止损守护） |
+| **每日 20:00 / 21:30 / 次日 08:50** | Google Apps Script 云端桥接器（免费） | 自动把 Google Doc / Gmail 订单转为纯文本 `order_YYYYMMDD.json` 落盘锁定盘前时间（不覆盖已有同日文件）；归档周六复盘报告与跨周经验台账；工作日 `08:50` 巡检日线缺单并汇总告警 |
 | **次交易日 09:25** | 撮合引擎截单红线 | `orders_inbox/` 下订单文件的修改时间不得晚于执行日 `09:25`，否则 A 线拒收（`rejected_after_cutoff`）、B/C 线顺延至再下一交易日 |
-| **每周五晚 / 周末** | 投资者 + 强模型（红队复盘） | 投喂 `paper_trading/reviews/weekly_review_latest.md` + [weekly_review_prompt.md](../../prompts/weekly_review_prompt.md)，按客观 T+5 归因决定是否迭代规则与提示词版本 |
+| **每周六 08:00** | Gemini 定时任务（`weekly_review`） | 直读 `weekly_review_prompt.md` + `weekly_review_latest.md` + `leaderboard.md` + `redteam_lessons_ledger.md`，输出七节红队报告并自动归档；月末最后一个周六评估是否发送 `[模拟盘月度升级提案]` 邮件（人工拍板前绝不改写交易提示词） |
 
 ---
 

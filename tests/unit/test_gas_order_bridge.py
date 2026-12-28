@@ -142,6 +142,83 @@ console.log('GAS_BRIDGE_TESTS_OK');
         )
         self.assertIn("GAS_BRIDGE_TESTS_OK", proc.stdout)
 
+    def test_03_review_bridge_helpers(self):
+        js_code = f"""
+const assert = require('node:assert/strict');
+const bridge = require({str(GAS_SCRIPT)!r});
+
+// 1. parseReviewFromFilename
+assert.deepEqual(bridge.parseReviewFromFilename('REVIEW_20261226'), {{ dateTag: '20261226', isoDate: '2026-12-26' }});
+assert.deepEqual(bridge.parseReviewFromFilename('REVIEW_20261226_redteam'), {{ dateTag: '20261226', isoDate: '2026-12-26' }});
+assert.equal(bridge.parseReviewFromFilename('REVIEW_20260230'), null);
+assert.equal(bridge.parseReviewFromFilename('ORDER_deyong_daily_20261226'), null);
+
+// 2. parseReviewFromSubject
+assert.equal(bridge.parseReviewFromSubject('[REVIEW][2026-12-26] 周度红队复盘'), '2026-12-26');
+assert.equal(bridge.parseReviewFromSubject('[REVIEW][2026-02-30]'), null);
+assert.equal(bridge.parseReviewFromSubject('普通邮件'), null);
+
+// 3. extractLessonsFromReview under Section 四
+const md = [
+  '### 三、本周最佳决策 vs 最差决策解剖',
+  '- [干扰项] 这条不能被抓进去',
+  '### 四、经验沉淀条目（供月度复盘聚合）',
+  '- [限价过保守] 688825 在 2026-12-24 挂低 2% 踏空后续 +6% -> 暂观察 / 待月度聚合',
+  '- [止损过紧] 601225 在 2026-12-25 跌破止损后 T+5 反弹 -> 暂观察 / 待月度聚合',
+  '### 五、下周风控关注点',
+  '- 关注 QDII 溢价风险',
+].join('\\n');
+const lessons = bridge.extractLessonsFromReview(md);
+assert.equal(lessons.length, 2);
+assert.ok(lessons[0].startsWith('[限价过保守]'));
+assert.ok(lessons[1].startsWith('[止损过紧]'));
+assert.deepEqual(bridge.extractLessonsFromReview('没有第四节'), []);
+
+// Fallback to plain bullets when no [tag] prefix exists in Section 四
+const fallbackMd = '### 四、经验沉淀\\n- 第一条观察\\n- 第二条观察\\n### 五、下周\\n- 跳过';
+assert.deepEqual(bridge.extractLessonsFromReview(fallbackMd), ['第一条观察', '第二条观察']);
+
+// 4. hasUpgradeProposal
+assert.equal(bridge.hasUpgradeProposal('一切正常，【月度结论】维持当前版本不变（继续观察）', '[REVIEW][2026-12-26]'), false);
+assert.equal(bridge.hasUpgradeProposal('【月度提案：建议升级】 建议调整止损规则', '[REVIEW][2026-12-26]'), true);
+assert.equal(bridge.hasUpgradeProposal('正文无标记', '[REVIEW][2026-12-26][UPGRADE_PROPOSAL]'), true);
+assert.equal(bridge.hasUpgradeProposal('已重复3次，建议升级版本到 v1.2', ''), true);
+
+// 5. appendLessonsToLedger initialization & idempotent duplicate-date skip
+const r1 = bridge.appendLessonsToLedger('', '2026-12-26', lessons);
+assert.equal(r1.changed, true);
+assert.ok(r1.content.includes('# 模拟盘红队复盘经验台账'));
+assert.ok(r1.content.includes('## 2026-12-26'));
+assert.ok(r1.content.includes('- [限价过保守]'));
+
+// Same date again -> unchanged
+const r2 = bridge.appendLessonsToLedger(r1.content, '2026-12-26', ['新的条目']);
+assert.equal(r2.changed, false);
+
+// New week date -> appended
+const r3 = bridge.appendLessonsToLedger(r1.content, '2027-01-02', ['[换手过高] 频繁调仓 -> 暂观察']);
+assert.equal(r3.changed, true);
+assert.ok(r3.content.includes('## 2026-12-26'));
+assert.ok(r3.content.includes('## 2027-01-02'));
+
+// Empty lessons -> unchanged
+assert.equal(bridge.appendLessonsToLedger(r1.content, '2027-01-09', []).changed, false);
+
+console.log('GAS_REVIEW_TESTS_OK');
+"""
+        proc = subprocess.run(
+            ["node", "-e", js_code],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"Node 复盘单元测试失败: stdout={proc.stdout!r}, stderr={proc.stderr!r}",
+        )
+        self.assertIn("GAS_REVIEW_TESTS_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

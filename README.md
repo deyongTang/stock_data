@@ -37,8 +37,10 @@ flowchart LR
     subgraph Delivery["4. 零服务器分发与强模型闭环"]
         DRV["Google Drive 冷热分离目录 + 邮件 + 异常告警"]
         XLS["各账户 5-Sheet 实时公式 Excel + leaderboard.xlsx"]
-        LLM["Gemini Skill / ChatGPT Scheduled Actions"]
+        LLM["Gemini / ChatGPT 定时任务 (20:00 日/周单 & 周六 08:00 复盘)"]
+        GAS["Google Apps Script 免费云端桥接器 (20:00 / 21:30 / 08:50)"]
         INBOX["orders_inbox/order_YYYYMMDD.json"]
+        REV_ARCH["reviews/redteam_YYYYMMDD.md + lessons_ledger.md"]
     end
 
     FY --> STK --> DB1
@@ -53,10 +55,14 @@ flowchart LR
     STK --> DRV
     ETF --> DRV
     REV --> DRV
-    DRV --> LLM --> INBOX
+    DRV -->|"直读最新底稿与 prompts/SKILL*.md"| LLM
+    LLM -->|"JSON / Google Doc / Gmail"| GAS
+    GAS -->|"通道A/B/C"| INBOX
+    GAS -->|"通道D: 复盘归档 + 月度提案邮件"| REV_ARCH
 ```
 
-- 完整 6 张架构、时序与三库 ER 图见：**[系统核心架构与设计图](docs/architecture/system-design.md)**
+- 完整端到端业务流程、状态机不变量、客观局限、故障矩阵、三库 ER 图见：**[系统核心架构与设计图](docs/architecture/system-design.md)**
+- 零 API Token 全自动交易与红队复盘配置见：**[零 API 全自动部署指南](docs/operations/zero-api-auto-trading-setup.md)**
 - 从本项目边实战边学金融见：**[实战金融与量化投研学院（docs/academy/）](docs/academy/00-roadmap-and-glossary.md)**
 
 ---
@@ -67,8 +73,9 @@ flowchart LR
 | :--- | :--- | :---: | :---: | :--- | :--- |
 | `fuyao_prod_sync.py` | `var/fuyao_prod.db` | 是（`--validate-only` 离线） | 是（`--validate-only` 只写审计） | `reports/prod/`（`--codes` 隔离至 `reports/adhoc/`） | **【个股生产主入口】** 扶摇+富途双源同步、单股停牌隔离、强门禁校验与 v3 底稿原子发布 |
 | `etf_prod_sync.py` | `var/fuyao_etf.db` | 是（`--validate-only` 离线） | 是（`--validate-only` 只写审计） | `reports/etf/` + 云盘 `etf_allocation_report_latest.md` | **【C 线 ETF 主入口】** 8 只跨资产 ETF 行情/净值/折溢价/指标/重仓/分红同步与配置底稿发布 |
-| `paper_trade.py` | `var/paper_ledger.db`（只读行情库） | 否（`--verify-online` 验新股时联网） | 是 | `reports/paper/` + 云盘 `paper_trading/` + `var/backups/paper/` | **【多账户撮合账本】** 同步 Excel 自选、校验 `09:25` 截单、次日 OHLC 撮合、除权除息、导出 5-Sheet 公式 Excel 与 SQLite 热备 |
+| `paper_trade.py` | `var/paper_ledger.db`（只读行情库） | 否（`--verify-online` 验新股时联网） | 是 | `reports/paper/` + 云盘 `paper_trading/` + `var/backups/paper/` | **【多账户撮合账本】** 同步 Excel 自选、防串户与 `09:25` 截单审计、次日 OHLC 撮合、周频续挂与止损守护、除权除息、导出 5-Sheet 公式 Excel 与 SQLite 热备 |
 | `paper_review.py` | 只读三库 | 否 | **否（严格只读）** | `reports/paper/reviews/` + 云盘 `paper_trading/reviews/` | **【客观复盘引擎】** 输出周度三线收益/超额/卡玛/换手、T+5 事后检验与 `(model, prompt_version)` 归因切片 |
+| `deploy/gas/bridge_orders_to_inbox.gs` | Google Drive / Gmail | 是（Google 云端） | 仅写订单/复盘归档 | `orders_inbox/order_YYYYMMDD.json` + `reviews/redteam_*.md` + 台账 | **【免费云端桥接器】** 零 API Token 将 Google Doc / Gmail 订单转纯 JSON 锁定盘前时间；周六复盘归档与经验台账沉淀；工作日 `08:50` 缺单告警 |
 | `deliver_prod_report.py` | 无 | 发信时联网 | 否 | Google Drive 冷热分离目录 / 邮件 | **【投递与运维守护】** 云盘同步（根目录只留最新底稿，历史入 `archive/YYYY-MM/`）、邮件订阅、故障告警与密钥过期巡检 |
 | `watchlist.py` | 只读 `var/paper_ledger.db` | `--verify` 时联网 | 否 | 终端 / `var/active_watch_pool.json` | 合并核心监控池与各账户 Excel 个人自选股，生成当日有效全量监控池 |
 | `fetch_futu.py` / `fetch_fuyao.py` | 无 / 独立测试库 | 是 | 否（调试用） | 终端标准输出 | 扶摇与富途 API 鉴权检查（`--check`）及接口只读探测（`--probe`） |
@@ -79,13 +86,13 @@ flowchart LR
 
 ## 三、三线实验账户与静态基准
 
-配置定义于 [config/paper_accounts.json](config/paper_accounts.json)（个股池见 [config/watch_pool.json](config/watch_pool.json)，ETF 池见 [config/etf_pool.json](config/etf_pool.json)）：
+配置定义于 [config/paper_accounts.json](config/paper_accounts.json)（个股池见 [config/watch_pool.json](config/watch_pool.json)，ETF 池见 [config/etf_pool.json](config/etf_pool.json)；初始本金 **100 万元**，合并监控池上限 **20 只**）：
 
 | 类别 | 账户 / 基准 ID | 赛道与节奏 | 标的与交易规则 |
 | :--- | :--- | :--- | :--- |
-| **A 线（个股日频）** | `deyong_daily` / 伙伴对照账户 | 每日 19:30 决策，次日盘前 `09:25` 截单 | A 股 T+1、10%/20% 涨跌停、单股上限 40%、佣金万2.5（最低¥5）+ 卖出印花税万5 + 过户费万0.1 |
-| **B 线（个股周频）** | `deyong_weekly` | 每周五复盘，未来 1–4 周配置，5 日窗口续挂 | 同 A 股税费与 T+1 规则，考察低换手趋势持仓 vs 日频波段 |
-| **C 线（ETF 周频）** | `deyong_etf_weekly` | 每周五 19:40 复盘，大类资产轮动 | 8 只跨资产 ETF（沪深300/红利低波/科创50/半导体/恒生科技/纳指/黄金/30年国债），免印花税与过户费、按品种区分 T+0/T+1、单标上限 50%、强拦高溢价 QDII |
+| **A 线（个股日频）** | `deyong_daily` / `liuhongjing_daily` / `xukai_daily` | 每日 `20:00` 决策，次日盘前 `09:25` 截单 | A 股 T+1、10%/20% 涨跌停、单股上限 40%、佣金万2.5（最低¥5）+ 卖出印花税万5 + 过户费万0.1 |
+| **B 线（个股周频）** | `deyong_weekly` | 每周五 `20:00` 复盘，未来 1–4 周配置，5 日窗口续挂与持有止损守护 | 同 A 股税费与 T+1 规则，考察低换手趋势持仓 vs 日频波段（短周新批次自动替代旧批次） |
+| **C 线（ETF 周频）** | `deyong_etf_weekly` | 每周五 `20:00` 复盘，大类资产轮动，5 日窗口续挂与持有止损守护 | 8 只跨资产 ETF（沪深300/红利低波/科创50/半导体/恒生科技/纳指/黄金/30年国债），免印花税与过户费、按品种区分 T+0/T+1、单标上限 50%、强拦高溢价 QDII |
 | **静态对照组** | `benchmark_equal` / `benchmark_hs300` / `benchmark_etf_balanced` | 零操作静态持有 | 个股池等权持有 / 沪深 300 / 全天候静态 ETF（50% 沪深300 + 25% 黄金 + 25% 30年国债） |
 
 ---
@@ -108,26 +115,29 @@ stock_data/
 ├── config/
 │   ├── watch_pool.json                      # 个股核心池、宽基基准、A+H 对照与海外映射
 │   ├── etf_pool.json                        # C 线 8 只跨资产 ETF 与全天候基准权重
-│   └── paper_accounts.json                  # 多账户参数、税费规则、09:25 截单与风控红线
+│   └── paper_accounts.json                  # 多账户参数（100 万 / 上限 20 只）、税费规则、09:25 截单与风控红线
 ├── prompts/
-│   ├── SKILL.md                             # Gemini 个股模拟盘 Skill（prompt_version: v1.0）
-│   ├── SKILL_ETF.md                         # Gemini 跨资产 ETF Skill（prompt_version: v1.0）
-│   ├── PROMPT_模拟盘通用提示词.md             # ChatGPT / Gemini 通用多账户执行提示词
-│   ├── weekly_review_prompt.md              # 周度红队复盘与提示词迭代提示词
+│   ├── SKILL.md                             # A/B 线个股 Skill（prompt_version: v1.1，含 account_id 与自动投递）
+│   ├── SKILL_ETF.md                         # C 线跨资产 ETF Skill（prompt_version: v1.1）
+│   ├── PROMPT_模拟盘通用提示词.md             # ChatGPT / Gemini 通用多账户执行提示词（v1.1）
+│   ├── weekly_review_prompt.md              # 七节红队复盘、经验台账与月度升级评估提示词
 │   ├── PARTNER_GUIDE.md                     # 合作伙伴 Google Drive 在线 Excel 使用指南
 │   └── stock_analysis_{daily,weekly}_prompt.md # A/B 双轨深度研报提示词
-├── deploy/launchd/
-│   ├── com.stockdata.fuyao-daily.plist      # macOS launchd 工作日 19:00 定时调度
-│   └── run_fuyao_daily.zsh                  # 防重入锁 + 全链路串联 + 失败自动告警邮件
+├── deploy/
+│   ├── launchd/
+│   │   ├── com.stockdata.fuyao-daily.plist  # macOS launchd 工作日 19:00 定时调度
+│   │   └── run_fuyao_daily.zsh              # 防重入锁 + 全链路串联 + 失败自动告警邮件
+│   └── gas/
+│       └── bridge_orders_to_inbox.gs        # Google Apps Script 免费云端四通道桥接器（订单 + 复盘归档 + 缺单巡检）
 ├── src/astock/
 │   ├── sources/                             # fuyao.py / fuyao_prod.py / fuyao_etf.py / futu*.py
 │   ├── paper/                               # engine.py / excel_book.py / exporter.py / profiles.py / reviewer.py / backup.py
 │   └── delivery/                            # prod_delivery.py（云盘冷热归档 / 邮件 / 告警 / 密钥巡检）
-├── tests/                                   # 276 项离线单元测试（含故障注入、除权除息、停牌隔离与截单回归）
+├── tests/                                   # 自动化离线测试（tests/unit/ 共 282 项用例，含 GAS 纯函数测试）
 ├── docs/
 │   ├── academy/                             # 【金融实战学院】跟着本项目学金融与量化投研（00–05）
-│   ├── architecture/                        # 系统架构设计图与目录规范
-│   ├── operations/                          # 生产管线、模拟盘与复盘运维手册
+│   ├── architecture/                        # 系统架构设计图、核心业务流程、不变量与目录规范
+│   ├── operations/                          # 生产管线、模拟盘与零 API 全自动交易/复盘部署手册
 │   ├── decisions/                           # 架构决策记录（ADR-0001 ~ ADR-0006）
 │   ├── plans/                               # 战略规划与里程碑路线图
 │   └── reviews/                             # 强模型横评与审计记录
@@ -149,8 +159,9 @@ stock_data/
 - **[第 5 讲：组合风控、绩效归因与量化/AI 交易四大防骗铁律](docs/academy/05-risk-attribution-and-quant-traps.md)**
 
 ### 工程架构、合作伙伴接入与运维手册
+- **系统架构与全链路审查入口**：[系统核心架构与设计图（三层闭环业务流程 + 不变量 + 故障矩阵）](docs/architecture/system-design.md)
+- **零 API 全自动闭环部署手册**：[零 API Token 全自动交易与红队复盘部署指南](docs/operations/zero-api-auto-trading-setup.md)
 - **合作伙伴零基础接入教程**：[合作伙伴 10 分钟接入与 AI 提示词使用全教程（保姆级）](prompts/PARTNER_GUIDE.md)
-- **系统架构图**：[系统核心架构与设计图（6张 Mermaid 图）](docs/architecture/system-design.md)
 - **模拟盘与复盘手册**：[多账户模拟盘、Excel 配置与周度复盘运维指南](docs/operations/paper-trading-and-review-guide.md)
 - **数据管线手册**：[生产级双源数据管线运行与验收手册](docs/operations/fuyao-production-pipeline.md)
 - **架构决策记录**：[ADR-0006：权威主源、物理隔离与自包含底稿](docs/decisions/ADR-0006-fuyao-single-source-and-llm-dossier.md)
@@ -183,6 +194,6 @@ python3 paper_review.py
 python3 deliver_prod_report.py --prod-dir reports/prod
 python3 deliver_prod_report.py --check-key-expiry
 
-# 6. 运行全量离线单元测试（276 项回归验证）
-python3 -m unittest discover -s tests -t . -q
+# 6. 运行核心模拟盘、ETF、运维与 GAS 桥接器离线回归测试
+python3 -m unittest tests.unit.test_paper_trade tests.unit.test_paper_excel tests.unit.test_paper_profiles tests.unit.test_m5_ops_and_review tests.unit.test_m5_corp_action_and_suspension tests.unit.test_fuyao_etf tests.unit.test_gas_order_bridge -v
 ```
