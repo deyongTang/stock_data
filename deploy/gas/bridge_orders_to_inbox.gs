@@ -29,17 +29,13 @@ const CONFIG = {
     liuhongjing_daily: { track: "A_daily", dailyRequired: true },
     xukai_daily: { track: "A_daily", dailyRequired: true },
   },
-  SENDER_TO_ACCOUNT: {
-    "lhj7418039@gmail.com": "liuhongjing_daily",
-    "albertwilling111@gmail.com": "xukai_daily",
-  },
-  ADMIN_EMAILS: ["tangdeyong.com@gmail.com"],
-  ALLOWED_SENDERS: {
-    "tangdeyong.com@gmail.com": ["*"],
-    "lhj7418039@gmail.com": ["liuhongjing_daily"],
-    "albertwilling111@gmail.com": ["xukai_daily"],
-  },
-  ALLOWED_REVIEW_SENDERS: ["tangdeyong.com@gmail.com"],
+  // 私有邮箱路由与白名单：公开仓库保持为空默认。
+  // 可在私有 GAS 编辑器直接填写，或通过 ScriptProperties 的 BRIDGE_SENDER_CONFIG_JSON 注入；
+  // 若 ADMIN_EMAILS 为空，运行时自动将当前部署者（Session.getEffectiveUser().getEmail()）设为单人管理员。
+  SENDER_TO_ACCOUNT: {},
+  ADMIN_EMAILS: [],
+  ALLOWED_SENDERS: {},
+  ALLOWED_REVIEW_SENDERS: [],
   GMAIL_SEARCH_QUERY: '(subject:"[ORDER]" OR ("decisions" AND "as_of")) -label:stock_orders_processed newer_than:7d',
   PROCESSED_GMAIL_LABEL: "stock_orders_processed",
   ERROR_GMAIL_LABEL: "stock_orders_error",
@@ -301,6 +297,147 @@ function parseAccountFromSubject(subject) {
   if (typeof subject !== "string") return null;
   const m = _SUBJECT_ORDER_RE.exec(subject);
   return m ? m[1] : null;
+}
+
+/**
+ * 严格判断邮件标题是否包含字面量 [ORDER] 标记（规避 Gmail 搜索忽略方括号导致的误召回）。
+ */
+function hasLiteralOrderTag(subject) {
+  return /\[ORDER\]/i.test(String(subject || ""));
+}
+
+/**
+ * 严格判断邮件标题是否包含字面量 [REVIEW] 标记（规避 Gmail 搜索忽略方括号导致的误召回）。
+ */
+function hasLiteralReviewTag(subject) {
+  return /\[REVIEW\]/i.test(String(subject || ""));
+}
+
+function _normalizeEmail(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (!s || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s)) return "";
+  return s;
+}
+
+function _uniqueEmails(arr) {
+  const seen = {};
+  const out = [];
+  if (!Array.isArray(arr)) return out;
+  for (let i = 0; i < arr.length; i++) {
+    const e = _normalizeEmail(arr[i]);
+    if (e && !seen[e]) {
+      seen[e] = true;
+      out.push(e);
+    }
+  }
+  return out;
+}
+
+/**
+ * 收窄 Gmail 检索表达式：排除失败标签并按白名单发件人过滤（忽略占位 @example.com），
+ * 防止无关邮件（如 GitHub "review" 通知）占满搜索限额。
+ */
+function buildScopedGmailQuery(baseQuery, senderEmails, errorLabel) {
+  let query = String(baseQuery || "").trim();
+  const errLbl = String(errorLabel || "").trim();
+  if (errLbl) {
+    const negToken = "-label:" + errLbl;
+    if (query.toLowerCase().indexOf(negToken.toLowerCase()) === -1) {
+      query = query ? query + " " + negToken : negToken;
+    }
+  }
+  const seen = {};
+  const validSenders = [];
+  if (Array.isArray(senderEmails)) {
+    for (let i = 0; i < senderEmails.length; i++) {
+      const e = _normalizeEmail(senderEmails[i]);
+      if (!e || e.endsWith("@example.com") || seen[e]) continue;
+      seen[e] = true;
+      validSenders.push(e);
+    }
+  }
+  if (validSenders.length > 0) {
+    const fromClause = "from:(" + validSenders.join(" OR ") + ")";
+    query = query ? fromClause + " (" + query + ")" : fromClause;
+  }
+  return query;
+}
+
+/**
+ * 解析运行时权限配置：
+ *   1. 优先合并 ScriptProperties JSON（BRIDGE_SENDER_CONFIG_JSON）中的 4 个权限字段；
+ *   2. 若合并后 ADMIN_EMAILS 为空且 effectiveUserEmail 为有效邮箱，自动回退为当前部署者单人管理员模式。
+ */
+function resolveRuntimeAuthConfig(baseConfig, effectiveUserEmail, scriptPropsJson) {
+  const base = baseConfig || CONFIG;
+  const senderToAccount = {};
+  if (base.SENDER_TO_ACCOUNT && typeof base.SENDER_TO_ACCOUNT === "object" && !Array.isArray(base.SENDER_TO_ACCOUNT)) {
+    const keys = Object.keys(base.SENDER_TO_ACCOUNT);
+    for (let i = 0; i < keys.length; i++) {
+      const ek = _normalizeEmail(keys[i]);
+      if (ek) senderToAccount[ek] = String(base.SENDER_TO_ACCOUNT[keys[i]] || "").trim();
+    }
+  }
+  let adminEmails = _uniqueEmails(base.ADMIN_EMAILS);
+  const allowedSenders = {};
+  if (base.ALLOWED_SENDERS && typeof base.ALLOWED_SENDERS === "object" && !Array.isArray(base.ALLOWED_SENDERS)) {
+    const keys = Object.keys(base.ALLOWED_SENDERS);
+    for (let i = 0; i < keys.length; i++) {
+      const ek = _normalizeEmail(keys[i]);
+      if (ek && Array.isArray(base.ALLOWED_SENDERS[keys[i]])) {
+        allowedSenders[ek] = base.ALLOWED_SENDERS[keys[i]].slice();
+      }
+    }
+  }
+  let allowedReviewSenders = _uniqueEmails(base.ALLOWED_REVIEW_SENDERS);
+
+  if (typeof scriptPropsJson === "string" && scriptPropsJson.trim()) {
+    try {
+      const propsObj = JSON.parse(scriptPropsJson);
+      if (propsObj && typeof propsObj === "object" && !Array.isArray(propsObj)) {
+        if (propsObj.SENDER_TO_ACCOUNT && typeof propsObj.SENDER_TO_ACCOUNT === "object" && !Array.isArray(propsObj.SENDER_TO_ACCOUNT)) {
+          const pKeys = Object.keys(propsObj.SENDER_TO_ACCOUNT);
+          for (let i = 0; i < pKeys.length; i++) {
+            const ek = _normalizeEmail(pKeys[i]);
+            if (ek) senderToAccount[ek] = String(propsObj.SENDER_TO_ACCOUNT[pKeys[i]] || "").trim();
+          }
+        }
+        if (Array.isArray(propsObj.ADMIN_EMAILS)) {
+          adminEmails = _uniqueEmails(adminEmails.concat(propsObj.ADMIN_EMAILS));
+        }
+        if (propsObj.ALLOWED_SENDERS && typeof propsObj.ALLOWED_SENDERS === "object" && !Array.isArray(propsObj.ALLOWED_SENDERS)) {
+          const aKeys = Object.keys(propsObj.ALLOWED_SENDERS);
+          for (let i = 0; i < aKeys.length; i++) {
+            const ek = _normalizeEmail(aKeys[i]);
+            if (ek && Array.isArray(propsObj.ALLOWED_SENDERS[aKeys[i]])) {
+              allowedSenders[ek] = propsObj.ALLOWED_SENDERS[aKeys[i]].slice();
+            }
+          }
+        }
+        if (Array.isArray(propsObj.ALLOWED_REVIEW_SENDERS)) {
+          allowedReviewSenders = _uniqueEmails(allowedReviewSenders.concat(propsObj.ALLOWED_REVIEW_SENDERS));
+        }
+      }
+    } catch (_err) {
+      // 忽略非法 ScriptProperties JSON，避免阻断桥接器主流程
+    }
+  }
+
+  const effEmail = _normalizeEmail(effectiveUserEmail);
+  if (adminEmails.length === 0 && effEmail) {
+    adminEmails = [effEmail];
+    if (allowedReviewSenders.indexOf(effEmail) === -1) {
+      allowedReviewSenders.push(effEmail);
+    }
+    allowedSenders[effEmail] = ["*"];
+  }
+
+  return Object.assign({}, base, {
+    SENDER_TO_ACCOUNT: senderToAccount,
+    ADMIN_EMAILS: adminEmails,
+    ALLOWED_SENDERS: allowedSenders,
+    ALLOWED_REVIEW_SENDERS: allowedReviewSenders,
+  });
 }
 
 /**
@@ -985,8 +1122,25 @@ function checkMissingDailyOrders(rootFolder, accountStateMap, dryRun) {
   return missing;
 }
 
+function _loadRuntimeConfig() {
+  let effEmail = "";
+  try {
+    effEmail = Session.getEffectiveUser().getEmail() || "";
+  } catch (_err) {
+    effEmail = "";
+  }
+  let propsJson = "";
+  try {
+    propsJson = PropertiesService.getScriptProperties().getProperty("BRIDGE_SENDER_CONFIG_JSON") || "";
+  } catch (_err) {
+    propsJson = "";
+  }
+  return resolveRuntimeAuthConfig(CONFIG, effEmail, propsJson);
+}
+
 function runOrderBridgeInternal(options) {
   const dryRun = Boolean(options && options.dryRun);
+  const runtimeCfg = _loadRuntimeConfig();
   const alerts = [];
   const summary = {
     dryRun: dryRun,
@@ -1133,12 +1287,22 @@ function runOrderBridgeInternal(options) {
     }
 
     // 通道 C：Gmail 定时任务邮件（逐封处理全线程，消息 ID 去重，严禁仅看最后一条或单次 break）
-    const processedLabel = dryRun ? null : _getOrCreateLabel(CONFIG.PROCESSED_GMAIL_LABEL);
-    const errorLabel = dryRun ? null : _getOrCreateLabel(CONFIG.ERROR_GMAIL_LABEL);
+    const processedLabel = dryRun ? null : _getOrCreateLabel(runtimeCfg.PROCESSED_GMAIL_LABEL);
+    const errorLabel = dryRun ? null : _getOrCreateLabel(runtimeCfg.ERROR_GMAIL_LABEL);
     const orderMsgPropKey = "processed_order_msg_ids";
     const processedOrderMsgs = _getProcessedMsgIds(orderMsgPropKey);
     let orderMsgDirty = false;
-    const threads = GmailApp.search(CONFIG.GMAIL_SEARCH_QUERY, 0, 50);
+    const runtimeOrderSenders = _uniqueEmails(
+      (runtimeCfg.ADMIN_EMAILS || [])
+        .concat(Object.keys(runtimeCfg.ALLOWED_SENDERS || {}))
+        .concat(Object.keys(runtimeCfg.SENDER_TO_ACCOUNT || {}))
+    );
+    const orderQuery = buildScopedGmailQuery(
+      runtimeCfg.GMAIL_SEARCH_QUERY,
+      runtimeOrderSenders,
+      runtimeCfg.ERROR_GMAIL_LABEL
+    );
+    const threads = GmailApp.search(orderQuery, 0, 50);
     for (let t = 0; t < threads.length; t++) {
       const thread = threads[t];
       const messages = thread.getMessages();
@@ -1151,7 +1315,7 @@ function runOrderBridgeInternal(options) {
         if (processedOrderMsgs[msgId]) continue;
 
         const subject = msg.getSubject() || "";
-        const hasOrderTag = /\[ORDER\]/i.test(subject);
+        const hasOrderTag = hasLiteralOrderTag(subject);
         const subjectAid = parseAccountFromSubject(subject);
         const senderEmail = extractEmailAddress(msg.getFrom() || "");
         const bodyText = msg.getPlainBody() || "";
@@ -1175,12 +1339,12 @@ function runOrderBridgeInternal(options) {
         let resolvedAid;
         try {
           const hintAid = extracted.account_id || subjectAid || null;
-          const expectedTrack = hintAid && CONFIG.ACCOUNTS[hintAid] ? CONFIG.ACCOUNTS[hintAid].track : null;
-          validated = validateOrderPayload(extracted, CONFIG.ACCOUNTS, expectedTrack);
+          const expectedTrack = hintAid && runtimeCfg.ACCOUNTS[hintAid] ? runtimeCfg.ACCOUNTS[hintAid].track : null;
+          validated = validateOrderPayload(extracted, runtimeCfg.ACCOUNTS, expectedTrack);
           resolvedAid = resolveTargetAccountId(
             validated,
             { subjectAccountId: subjectAid, senderEmail: senderEmail },
-            CONFIG
+            runtimeCfg
           );
         } catch (err) {
           const eMsg = "Gmail 订单校验失败 [" + subject + "]：" + (err && err.message ? err.message : String(err));
@@ -1269,7 +1433,7 @@ function runOrderBridgeInternal(options) {
     }
 
     // 通道 D：红队周度复盘报告自动归档与经验台账沉淀（原生 .md + Drive Google Doc + Gmail [REVIEW]）
-    _runReviewBridge(rootFolder, alerts, summary, dryRun);
+    _runReviewBridge(rootFolder, alerts, summary, dryRun, runtimeCfg);
 
     // 盘前缺单巡检（北京时间工作日 08:30–09:20 触发，每日去重告警）
     const missingAlerts = checkMissingDailyOrders(rootFolder, accountStateMap, dryRun);
@@ -1449,7 +1613,8 @@ function _archiveReviewReport(reviewsFolder, isoDate, rawText, subject, sourceDe
   }
 }
 
-function _runReviewBridge(rootFolder, alerts, summary, dryRun) {
+function _runReviewBridge(rootFolder, alerts, summary, dryRun, runtimeCfgOpt) {
+  const runtimeCfg = runtimeCfgOpt || _loadRuntimeConfig();
   const reviewsFolder = _getReviewsFolder(rootFolder, !dryRun);
   if (!reviewsFolder) return;
 
@@ -1546,16 +1711,25 @@ function _runReviewBridge(rootFolder, alerts, summary, dryRun) {
 
   // 复盘通道 C：Gmail [REVIEW] 邮件自动归档与台账沉淀（仅允许管理员白名单 + 全线程消息 ID 去重）
   const allowedReviewSet = {};
-  const revSenders = Array.isArray(CONFIG.ALLOWED_REVIEW_SENDERS) ? CONFIG.ALLOWED_REVIEW_SENDERS : CONFIG.ADMIN_EMAILS || [];
-  for (let s = 0; s < revSenders.length; s++) {
-    allowedReviewSet[String(revSenders[s]).trim().toLowerCase()] = true;
+  const revSenders =
+    Array.isArray(runtimeCfg.ALLOWED_REVIEW_SENDERS) && runtimeCfg.ALLOWED_REVIEW_SENDERS.length > 0
+      ? runtimeCfg.ALLOWED_REVIEW_SENDERS
+      : (runtimeCfg.ADMIN_EMAILS || []);
+  const runtimeReviewSenders = _uniqueEmails(revSenders);
+  for (let s = 0; s < runtimeReviewSenders.length; s++) {
+    allowedReviewSet[runtimeReviewSenders[s]] = true;
   }
-  const processedRevLabel = dryRun ? null : _getOrCreateLabel(CONFIG.PROCESSED_REVIEW_GMAIL_LABEL);
-  const errorRevLabel = dryRun ? null : _getOrCreateLabel(CONFIG.ERROR_REVIEW_GMAIL_LABEL);
+  const processedRevLabel = dryRun ? null : _getOrCreateLabel(runtimeCfg.PROCESSED_REVIEW_GMAIL_LABEL);
+  const errorRevLabel = dryRun ? null : _getOrCreateLabel(runtimeCfg.ERROR_REVIEW_GMAIL_LABEL);
   const revMsgPropKey = "processed_review_msg_ids";
   const processedRevMsgs = _getProcessedMsgIds(revMsgPropKey);
   let revMsgDirty = false;
-  const threads = GmailApp.search(CONFIG.REVIEW_GMAIL_SEARCH_QUERY, 0, 20);
+  const revQuery = buildScopedGmailQuery(
+    runtimeCfg.REVIEW_GMAIL_SEARCH_QUERY,
+    runtimeReviewSenders,
+    runtimeCfg.ERROR_REVIEW_GMAIL_LABEL
+  );
+  const threads = GmailApp.search(revQuery, 0, 20);
   for (let t = 0; t < threads.length; t++) {
     const thread = threads[t];
     const messages = thread.getMessages();
@@ -1565,9 +1739,11 @@ function _runReviewBridge(rootFolder, alerts, summary, dryRun) {
       const msg = messages[m];
       const msgId = msg.getId();
       if (processedRevMsgs[msgId]) continue;
+      // Gmail 搜索会忽略方括号，必须在校验发件人白名单之前先严格验证标题字面量 [REVIEW]
+      const subject = msg.getSubject() || "";
+      if (!hasLiteralReviewTag(subject)) continue;
       const bodyText = msg.getPlainBody() || "";
       if (!bodyText.trim()) continue;
-      const subject = msg.getSubject() || "";
       const senderEmail = extractEmailAddress(msg.getFrom() || "");
       if (!senderEmail || !allowedReviewSet[senderEmail]) {
         const eMsg = "Gmail 复盘发件人未授权 [" + subject + "]（" + (senderEmail || "未知") + "），已拒收";
@@ -1626,6 +1802,10 @@ if (typeof module !== "undefined" && module.exports) {
     validateOrderPayload,
     parseAccountFromFilename,
     parseAccountFromSubject,
+    hasLiteralOrderTag,
+    hasLiteralReviewTag,
+    buildScopedGmailQuery,
+    resolveRuntimeAuthConfig,
     extractEmailAddress,
     getAllowedAccountsForSender,
     resolveTargetAccountId,

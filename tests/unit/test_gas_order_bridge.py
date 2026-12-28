@@ -283,6 +283,201 @@ console.log('GAS_REVIEW_TESTS_OK');
         )
         self.assertIn("GAS_REVIEW_TESTS_OK", proc.stdout)
 
+    def test_04_gmail_tag_scope_runtime_auth_and_privacy(self):
+        # 1. Static privacy guard on tracked public script
+        content = GAS_SCRIPT.read_text(encoding="utf-8")
+        lower_content = content.lower()
+        for forbidden_domain in ("@gmail.com", "@qq.com", "@163.com"):
+            self.assertNotIn(
+                forbidden_domain,
+                lower_content,
+                f"公开仓库脚本 {GAS_SCRIPT} 不得包含个人真实邮箱域名 {forbidden_domain}",
+            )
+
+        js_code = f"""
+const assert = require('node:assert/strict');
+const bridge = require({str(GAS_SCRIPT)!r});
+
+// 2. Public CONFIG defaults are empty
+assert.deepEqual(bridge.CONFIG.SENDER_TO_ACCOUNT, {{}});
+assert.deepEqual(bridge.CONFIG.ADMIN_EMAILS, []);
+assert.deepEqual(bridge.CONFIG.ALLOWED_SENDERS, {{}});
+assert.deepEqual(bridge.CONFIG.ALLOWED_REVIEW_SENDERS, []);
+
+// 3. Literal bracket tag checks prevent Gmail bracket-stripping false positives
+assert.equal(bridge.hasLiteralReviewTag('[REVIEW][2026-12-26] 周度红队复盘'), true);
+assert.equal(bridge.hasLiteralReviewTag('[review] lower case'), true);
+assert.equal(bridge.hasLiteralReviewTag('[GitHub] Please review this sign in'), false);
+assert.equal(bridge.hasLiteralReviewTag('Code review requested'), false);
+assert.equal(bridge.hasLiteralReviewTag(''), false);
+assert.equal(bridge.hasLiteralReviewTag(null), false);
+
+assert.equal(bridge.hasLiteralOrderTag('[ORDER][deyong_daily] 2026-12-26'), true);
+assert.equal(bridge.hasLiteralOrderTag('[order] plan'), true);
+assert.equal(bridge.hasLiteralOrderTag('Amazon order confirmation'), false);
+assert.equal(bridge.hasLiteralOrderTag('Your order has shipped'), false);
+assert.equal(bridge.hasLiteralOrderTag(''), false);
+
+// 4. buildScopedGmailQuery appends -label:error (once) and scopes from:(...)
+const q1 = bridge.buildScopedGmailQuery(
+  'subject:"[REVIEW]" -label:stock_reviews_processed newer_than:14d',
+  ['Owner@Test.ORG', 'owner@test.org', 'dummy@example.com', 'not-an-email', 'Peer@Demo.NET'],
+  'stock_reviews_error'
+);
+assert.equal(
+  q1,
+  'from:(owner@test.org OR peer@demo.net) (subject:"[REVIEW]" -label:stock_reviews_processed newer_than:14d -label:stock_reviews_error)'
+);
+const q2 = bridge.buildScopedGmailQuery(
+  'subject:"[ORDER]" -label:stock_orders_error newer_than:7d',
+  ['dummy@example.com', ''],
+  'stock_orders_error'
+);
+assert.equal(q2, 'subject:"[ORDER]" -label:stock_orders_error newer_than:7d');
+
+// 5. resolveRuntimeAuthConfig: single-user zero-config fallback without mutating baseConfig
+const effCfg = bridge.resolveRuntimeAuthConfig(bridge.CONFIG, 'Deployer@Test.ORG', '');
+assert.deepEqual(effCfg.ADMIN_EMAILS, ['deployer@test.org']);
+assert.deepEqual(effCfg.ALLOWED_REVIEW_SENDERS, ['deployer@test.org']);
+assert.deepEqual(effCfg.ALLOWED_SENDERS, {{ 'deployer@test.org': ['*'] }});
+assert.deepEqual(bridge.CONFIG.ADMIN_EMAILS, []);
+
+// 6. resolveRuntimeAuthConfig: merges ScriptProperties JSON & skips auto-promote when ADMIN_EMAILS present
+const propsJson = JSON.stringify({{
+  ADMIN_EMAILS: ['Boss@Test.ORG'],
+  SENDER_TO_ACCOUNT: {{ 'Partner@Demo.NET': 'xukai_daily' }},
+  ALLOWED_SENDERS: {{ 'Partner@Demo.NET': ['xukai_daily'] }},
+  ALLOWED_REVIEW_SENDERS: ['Boss@Test.ORG'],
+}});
+const mergedCfg = bridge.resolveRuntimeAuthConfig(bridge.CONFIG, 'Other@Test.ORG', propsJson);
+assert.deepEqual(mergedCfg.ADMIN_EMAILS, ['boss@test.org']);
+assert.deepEqual(mergedCfg.SENDER_TO_ACCOUNT, {{ 'partner@demo.net': 'xukai_daily' }});
+assert.deepEqual(mergedCfg.ALLOWED_SENDERS, {{ 'partner@demo.net': ['xukai_daily'] }});
+assert.deepEqual(mergedCfg.ALLOWED_REVIEW_SENDERS, ['boss@test.org']);
+
+// Malformed ScriptProperties JSON gracefully falls back to deployer admin
+const badPropsCfg = bridge.resolveRuntimeAuthConfig(bridge.CONFIG, 'Solo@Test.ORG', '{{broken');
+assert.deepEqual(badPropsCfg.ADMIN_EMAILS, ['solo@test.org']);
+
+console.log('GAS_SCOPE_AUTH_PRIVACY_OK');
+"""
+        proc = subprocess.run(
+            ["node", "-e", js_code],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"Node scope/auth/privacy 单元测试失败: stdout={proc.stdout!r}, stderr={proc.stderr!r}",
+        )
+        self.assertIn("GAS_SCOPE_AUTH_PRIVACY_OK", proc.stdout)
+
+    def test_05_review_bridge_skips_non_literal_review_without_alert(self):
+        js_code = f"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+
+const code = fs.readFileSync({str(GAS_SCRIPT)!r}, 'utf8');
+const alerts = [];
+const addedLabels = [];
+let capturedQuery = '';
+const savedProps = {{}};
+
+const fakeReviewsFolder = {{
+  getFoldersByName: () => ({{ hasNext: () => true, next: () => fakeReviewsFolder }}),
+  getFilesByName: () => ({{ hasNext: () => false }}),
+  getFiles: () => ({{ hasNext: () => false }}),
+  getFilesByType: () => ({{ hasNext: () => false }}),
+}};
+const fakeRootFolder = {{
+  getFoldersByName: () => ({{ hasNext: () => true, next: () => fakeReviewsFolder }}),
+  getFilesByType: () => ({{ hasNext: () => false }}),
+}};
+
+const noiseMsg = {{
+  getId: () => 'm_noise',
+  getSubject: () => '[GitHub] Please review this sign in',
+  getFrom: () => 'noreply@github.com',
+  getPlainBody: () => 'Please review this sign in from a new device',
+  getDate: () => new Date('2026-12-28T00:00:00Z'),
+}};
+const unauthMsg = {{
+  getId: () => 'm_unauth',
+  getSubject: () => '[REVIEW][2026-12-26] Fake review',
+  getFrom: () => 'attacker@evil.net',
+  getPlainBody: () => '### 四、经验沉淀\\n- bad',
+  getDate: () => new Date('2026-12-28T00:00:00Z'),
+}};
+
+const sandbox = {{
+  console,
+  Date,
+  Math,
+  Number,
+  Object,
+  Array,
+  String,
+  Boolean,
+  Set,
+  RegExp,
+  JSON,
+  Error,
+  Logger: {{ log: () => {{}} }},
+  MimeType: {{ GOOGLE_DOCS: 'doc', GOOGLE_SHEETS: 'sheet', PLAIN_TEXT: 'txt' }},
+  Utilities: {{ formatDate: () => '2026-12-26' }},
+  DriveApp: {{ getRootFolder: () => ({{ getFilesByType: () => ({{ hasNext: () => false }}) }}) }},
+  PropertiesService: {{
+    getScriptProperties: () => ({{
+      getProperty: (k) => savedProps[k] || null,
+      setProperty: (k, v) => {{ savedProps[k] = v; }},
+    }}),
+  }},
+  Session: {{ getEffectiveUser: () => ({{ getEmail: () => 'owner@test.org' }}) }},
+  GmailApp: {{
+    getUserLabelByName: (name) => ({{ name }}),
+    createLabel: (name) => ({{ name }}),
+    search: (q) => {{
+      capturedQuery = q;
+      return [
+        {{ getMessages: () => [noiseMsg], addLabel: (l) => addedLabels.push('noise:' + l.name) }},
+        {{ getMessages: () => [unauthMsg], addLabel: (l) => addedLabels.push('unauth:' + l.name) }},
+      ];
+    }},
+  }},
+}};
+vm.runInNewContext(code, sandbox);
+const summary = {{ errors: [], reviewsArchived: [], upgradeProposals: [] }};
+sandbox._runReviewBridge(fakeRootFolder, alerts, summary, false);
+
+assert.equal(capturedQuery.startsWith('from:(owner@test.org) '), true);
+assert.equal(capturedQuery.includes('-label:stock_reviews_error'), true);
+// GitHub noise email is silently ignored: no alert, no error label!
+assert.equal(addedLabels.includes('noise:stock_reviews_error'), false);
+assert.equal(addedLabels.includes('noise:stock_reviews_processed'), false);
+// Literal [REVIEW] from unauthorized sender is still rejected & labeled!
+assert.equal(addedLabels.includes('unauth:stock_reviews_error'), true);
+assert.equal(alerts.length, 1);
+assert.ok(alerts[0].includes('attacker@evil.net'));
+assert.ok(!alerts[0].includes('github'));
+
+console.log('GAS_REVIEW_FILTER_OK');
+"""
+        proc = subprocess.run(
+            ["node", "-e", js_code],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"Node 复盘过滤回归失败: stdout={proc.stdout!r}, stderr={proc.stderr!r}",
+        )
+        self.assertIn("GAS_REVIEW_FILTER_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
