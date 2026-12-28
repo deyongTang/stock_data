@@ -39,7 +39,7 @@ description: 基于每日盘后 A 股双源权威数据底稿（stock_analysis_r
 - `持有不动`：默认不交易；若对当前已持仓且可卖标的填写了有效的 `stop_loss_price`（低于前收盘价），次日盘中跌破将自动触发止损卖出保护。
 - `观望不动`：不交易。
 
-## 输出结构（严格按以下三节顺序输出）
+## 输出结构（严格按以下四节顺序输出）
 
 ### 一、明日可执行操作单（置于全文最顶部，禁止铺垫寒暄）
 | 标的 | 明日指令 | 建议触发价格区间（元） | 目标仓位% | 止损红线（元） | 一句话核心理由 |
@@ -49,14 +49,15 @@ description: 基于每日盘后 A 股双源权威数据底稿（stock_analysis_r
 聚焦影响明日盈亏的核心边际变化：资金/筹码博弈、海外映射与 A/H 溢价（如有）、关键支撑压力位、最致命的反方证伪风险。
 
 ### 三、标准交易指令（供后台撮合引擎自动读取）
-**严格在全文最末尾输出唯一一个 ```json 代码块**（纯 JSON，禁止注释，禁止 `NaN`/`Infinity`，每个监控池标的只出现一次，不适用字段填 `null` 禁止填 `0` 占位）：
+**严格在全文末尾输出唯一一个 ```json 代码块**（纯 JSON，禁止注释，禁止 `NaN`/`Infinity`，每个监控池标的只出现一次，不适用字段填 `null` 禁止填 `0` 占位）。本 Skill 同时支持 **`A_daily`**（日频个股，次日有效）与 **`B_weekly`**（周频个股，5 个交易日有效窗口，`horizon` 建议填 `"1-4w"`），请务必与 `portfolio_latest.md` 标题中标注的「赛道」和账户 ID 完全一致：
 
 ```json
 {
+  "account_id": "<必填：与 portfolio_latest.md 标题一致，如 deyong_daily 或 deyong_weekly>",
   "as_of": "YYYY-MM-DD（必须填今日数据底稿的交易日，不要填明天）",
-  "track": "A_daily",
+  "track": "A_daily 或 B_weekly（与 portfolio_latest.md 赛道一致）",
   "model": "Gemini",
-  "prompt_version": "v1.0",
+  "prompt_version": "v1.1",
   "decisions": [
     {
       "code": "688825",
@@ -68,10 +69,18 @@ description: 基于每日盘后 A 股双源权威数据底稿（stock_analysis_r
       "take_profit_price": null,
       "stop_loss_price": null,
       "target_weight_pct": null,
-      "horizon": "1-5d",
+      "horizon": "1-5d（B_weekly 填 1-4w）",
       "confidence": "low|medium|high",
       "thesis": "不超过40字的核心判断"
     }
   ]
 }
 ```
+
+### 四、自动投递指令（零人工干预闭环，必做）
+完成上述三节输出后，**不要等用户复制粘贴**，请按当前工具权限立即完成以下任一投递动作（二选一，优先通道 1）：
+1. **通道 1（Google Drive 优先）**：将完整报告或文末纯 JSON 保存到 `stock_data_reports/paper_trading/accounts/<account_id>/orders_inbox/`，文件名 `order_YYYYMMDD.json`（`YYYYMMDD` 为底稿交易日 `as_of`）。
+   - 若当前工具只能创建 Google Doc 而无法写纯文本 `.json`，请将 Google Doc 命名为 **`ORDER_<account_id>_YYYYMMDD`** 并保存在 `orders_inbox/` 或 `stock_data_reports/` 根目录，正文保留上述唯一一个 ```` ```json ```` 代码块；云端 Google Apps Script 会自动转成纯 `.json` 并归档原件。
+2. **通道 2（Gmail 兜底）**：若当前运行环境无 Drive 写入权限，请通过 Gmail 插件向账户本人邮箱发送一封邮件：
+   - 主题严格为：`[ORDER][<account_id>][YYYY-MM-DD]`
+   - 正文包含完整报告与上述唯一一个 ```` ```json ```` 代码块，云端桥接器会自动路由入箱并打标防重。

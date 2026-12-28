@@ -16,7 +16,8 @@
 ### 方式 2：用 ChatGPT / 邮件收报告的伙伴（同样极简）
 1. **首次配置（仅一次）**：在 ChatGPT 里新建一个**独立定时任务**（不要挂在日常长聊天里，防止旧对话噪音堆积）或固定 Project，把下方提示词贴进去作为规则。
 2. **每天运行**：读取最新的 `stock_analysis_report_latest.md`（严禁读取 `archive/` 历史归档）与 `portfolio_latest.md`（已自带当前持仓的入场逻辑、止损参考与最近委托回执），输出今日投研报告与明日指令。
-3. **日常维护自选股与查账**：直接在线编辑 Drive 里的 `<你的账户>.xlsx`（Sheet 1 `配置与自选`），支持下拉切换每只股票的 `启用` / `暂停` / `只卖不买` 状态，并实时在「我的钱包」查看公式统计的资金与盈亏。
+3. **自动投递闭环（无需人工复制粘贴）**：AI 输出含 `account_id` 的标准 ```` ```json ```` 代码块后，可通过 **Google Drive** 写入 `orders_inbox/`（纯 `.json` 或命名 `ORDER_<account_id>_YYYYMMDD` 的 Google Doc），或通过 **Gmail** 发送主题为 `[ORDER][<account_id>][YYYY-MM-DD]` 的邮件至管理员/本人邮箱，云端 Google Apps Script 桥接器会自动校验落盘为 `order_YYYYMMDD.json`，供每晚 `19:00` Mac 撮合引擎客观核算。
+4. **日常维护自选股与查账**：直接在线编辑 Drive 里的 `<你的账户>.xlsx`（Sheet 1 `配置与自选`），支持下拉切换每只股票的 `启用` / `暂停` / `只卖不买` 状态，并实时在「我的钱包」查看公式统计的资金与盈亏。
 
 ---
 
@@ -57,14 +58,15 @@
 聚焦真正影响明日盈亏的边际变化：资金/筹码博弈、海外映射与 A/H 溢价（如有）、关键支撑压力位、最致命的反方证伪风险。
 
 ### 三、标准交易指令（供后台撮合引擎自动读取）
-**严格在全文最末尾输出唯一一个 ```json 代码块**（纯 JSON，禁止注释，禁止 NaN/Infinity，每个监控池标的只出现一次，不适用字段填 `null` 禁止填 `0` 占位）：
+**严格在全文末尾输出唯一一个 ```json 代码块**（纯 JSON，禁止注释，禁止 NaN/Infinity，每个监控池标的只出现一次，不适用字段填 `null` 禁止填 `0` 占位）：
 
 ```json
 {
+  "account_id": "<必填：与 portfolio_latest.md 标题一致，如 liuhongjing_daily>",
   "as_of": "YYYY-MM-DD（必须填今日数据底稿的交易日，不要填明天）",
-  "track": "A_daily",
-  "model": "填写你的模型名称，如 Gemini-2.5-Pro 或 GPT-5",
-  "prompt_version": "v1.0",
+  "track": "A_daily 或 B_weekly（与 portfolio_latest.md 赛道一致）",
+  "model": "填写你的模型名称，如 Gemini 或 GPT-5",
+  "prompt_version": "v1.1",
   "decisions": [
     {
       "code": "688825",
@@ -76,11 +78,14 @@
       "take_profit_price": null,
       "stop_loss_price": null,
       "target_weight_pct": null,
-      "horizon": "1-5d",
+      "horizon": "1-5d（B_weekly 填 1-4w）",
       "confidence": "low|medium|high",
       "thesis": "不超过40字的核心判断"
     }
   ]
 }
 ```
+
+### 四、自动投递指令（若已关联 Drive 或邮件工具）
+输出完毕后，优先保存至 `stock_data_reports/paper_trading/accounts/<account_id>/orders_inbox/order_YYYYMMDD.json`（若只能新建 Google Doc，命名 `ORDER_<account_id>_YYYYMMDD`）；否则发送邮件（主题 `[ORDER][<account_id>][YYYY-MM-DD]`，正文含上述 JSON 块）供云端 Google Apps Script 桥接器自动入箱。
 ```

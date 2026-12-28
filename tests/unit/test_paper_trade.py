@@ -965,6 +965,514 @@ class TestPaperTrade(unittest.TestCase):
             self.assertIn("paper_trading/accounts/partner_daily/orders_inbox/", partner_md)
             self.assertIn("unsupported_gdoc", partner_md)
 
+    def test_19_weekly_etf_carryover_hold_stoploss_supersede_and_inprogress_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_dir = root / "config"
+            cfg_dir.mkdir(parents=True)
+            stock_pool = cfg_dir / "watch_pool.json"
+            stock_pool.write_text(json.dumps({"codes": ["601225", "688825", "688981"]}, ensure_ascii=False), encoding="utf-8")
+            etf_pool = cfg_dir / "etf_pool.json"
+            etf_pool.write_text(
+                json.dumps(
+                    {
+                        "name": "测试ETF池",
+                        "etfs": [
+                            {"code": "510300", "thscode": "510300.SH", "name": "沪深300ETF", "asset_class": "A股", "t_plus": 1, "limit_pct": 10.0, "is_qdii": False},
+                            {"code": "518880", "thscode": "518880.SH", "name": "黄金ETF", "asset_class": "黄金", "t_plus": 0, "limit_pct": 10.0, "is_qdii": False},
+                            {"code": "511090", "thscode": "511090.SH", "name": "30年国债ETF", "asset_class": "债", "t_plus": 0, "limit_pct": 10.0, "is_qdii": False},
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            paper_cfg = cfg_dir / "paper_accounts.json"
+            paper_cfg.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "pool_config": str(stock_pool),
+                        "etf_pool_config": str(etf_pool),
+                        "default_initial_cash": 200000.0,
+                        "fee_rules": {"commission_rate": 0.00025, "min_commission": 5.0, "sell_stamp_duty_rate": 0.0005, "transfer_fee_rate": 0.00001},
+                        "etf_fee_rules": {"commission_rate": 0.00025, "min_commission": 5.0, "sell_stamp_duty_rate": 0.0, "transfer_fee_rate": 0.0},
+                        "risk_limits": {"max_single_weight_pct": 50.0, "enforce_t_plus_1": True, "auto_stop_loss": True},
+                        "accounts": [
+                            {"account_id": "bw_hold", "display_name": "周线持有止损", "owner": "d", "track": "B_weekly", "asset_type": "stock", "initial_cash": 200000.0, "start_date": "2026-12-21", "enabled": True},
+                            {"account_id": "bw_sup", "display_name": "周线替代", "owner": "d", "track": "B_weekly", "asset_type": "stock", "initial_cash": 200000.0, "start_date": "2026-12-21", "enabled": True},
+                            {"account_id": "bw_sup_part", "display_name": "周线部分成交替代", "owner": "d", "track": "B_weekly", "asset_type": "stock", "initial_cash": 200000.0, "start_date": "2026-12-21", "enabled": True},
+                            {"account_id": "bw_guard", "display_name": "周线防篡改", "owner": "d", "track": "B_weekly", "asset_type": "stock", "initial_cash": 200000.0, "start_date": "2026-12-21", "enabled": True},
+                            {"account_id": "ce_carry", "display_name": "ETF续挂", "owner": "d", "track": "C_etf_weekly", "asset_type": "etf", "initial_cash": 200000.0, "start_date": "2026-12-21", "enabled": True},
+                            {"account_id": "ce_hold", "display_name": "ETF持有止损", "owner": "d", "track": "C_etf_weekly", "asset_type": "etf", "initial_cash": 200000.0, "start_date": "2026-12-21", "enabled": True},
+                        ],
+                        "benchmarks": [],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+            # 6 trading days: Day 0 (12-21) .. Day 5 (12-28)
+            stock_mdb = _create_market_db(
+                root / "stock.db",
+                stocks=[("601225", "陕西煤业"), ("688825", "长鑫科技"), ("688981", "中芯国际")],
+                bars=[
+                    # 601225: Day 1-2 above 9.50; Day 3 low=9.40 breaches 9.50 stop!
+                    ("601225", "2026-12-21", 10.0, 10.0, 10.1, 9.9, 1e6, 0.0),
+                    ("601225", "2026-12-22", 10.0, 9.9, 10.1, 9.8, 1e6, -0.1),
+                    ("601225", "2026-12-23", 9.9, 9.8, 10.0, 9.6, 1e6, -0.1),
+                    ("601225", "2026-12-24", 9.7, 9.6, 9.8, 9.4, 1e6, -0.2),
+                    ("601225", "2026-12-25", 9.6, 9.7, 9.8, 9.55, 1e6, 0.1),
+                    ("601225", "2026-12-28", 9.7, 9.8, 9.9, 9.6, 1e6, 0.1),
+                    # 688825: never breaches 18.00 across 5 days; Day 2 low=18.80 hits limit buy <=19.00
+                    ("688825", "2026-12-21", 20.0, 20.0, 20.2, 19.8, 1e6, 0.0),
+                    ("688825", "2026-12-22", 20.0, 19.8, 20.1, 19.5, 1e6, -0.2),
+                    ("688825", "2026-12-23", 19.8, 19.3, 19.9, 18.8, 1e6, -0.5),
+                    ("688825", "2026-12-24", 19.3, 19.2, 19.5, 19.0, 1e6, -0.1),
+                    ("688825", "2026-12-25", 19.2, 19.3, 19.6, 19.1, 1e6, 0.1),
+                    ("688825", "2026-12-28", 19.3, 19.5, 19.7, 19.2, 1e6, 0.2),
+                    # 688981: Day 1-2 above 48.0; Day 3 low=47.5 hits Week 1 limit buy <=48.0 (must NOT fill after supersede!)
+                    ("688981", "2026-12-21", 50.0, 50.0, 50.5, 49.5, 1e6, 0.0),
+                    ("688981", "2026-12-22", 50.0, 49.8, 50.2, 49.2, 1e6, -0.2),
+                    ("688981", "2026-12-23", 49.8, 49.5, 50.0, 49.0, 1e6, -0.3),
+                    ("688981", "2026-12-24", 49.0, 48.2, 49.2, 47.5, 1e6, -1.3),
+                    ("688981", "2026-12-25", 48.2, 48.5, 48.8, 48.0, 1e6, 0.3),
+                    ("688981", "2026-12-28", 48.5, 48.8, 49.0, 48.2, 1e6, 0.3),
+                ],
+            )
+
+            etf_db = root / "etf.db"
+            ec = sqlite3.connect(etf_db)
+            ec.executescript(
+                """
+                CREATE TABLE etf_basic (
+                    code TEXT PRIMARY KEY,
+                    thscode TEXT,
+                    name TEXT NOT NULL,
+                    asset_class TEXT,
+                    t_plus INTEGER DEFAULT 1,
+                    limit_pct REAL DEFAULT 10.0,
+                    is_qdii INTEGER DEFAULT 0,
+                    updated_at TEXT
+                );
+                CREATE TABLE etf_daily_quote (
+                    code TEXT NOT NULL,
+                    trade_date TEXT NOT NULL,
+                    open REAL,
+                    close REAL,
+                    high REAL,
+                    low REAL,
+                    volume_shares REAL,
+                    amount_yuan REAL,
+                    change REAL,
+                    PRIMARY KEY (code, trade_date)
+                );
+                """
+            )
+            ec.executemany(
+                "INSERT INTO etf_basic (code, thscode, name, asset_class, t_plus, limit_pct, is_qdii, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, '2026-12-28')",
+                [
+                    ("510300", "510300.SH", "沪深300ETF", "A股", 1, 10.0, 0),
+                    ("518880", "518880.SH", "黄金ETF", "黄金", 0, 10.0, 0),
+                    ("511090", "511090.SH", "30年国债ETF", "债", 0, 10.0, 0),
+                ],
+            )
+            ec.executemany(
+                "INSERT INTO etf_daily_quote (code, trade_date, open, close, high, low, volume_shares, amount_yuan, change) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    # 510300: limit buy <= 3.95 stays pending Day 1 & Day 2, fills Day 3 (low=3.90)
+                    ("510300", "2026-12-21", 4.05, 4.05, 4.08, 4.02, 1e6, 4.05e6, 0.0),
+                    ("510300", "2026-12-22", 4.04, 4.03, 4.06, 4.00, 1e6, 4.03e6, -0.02),
+                    ("510300", "2026-12-23", 4.02, 4.00, 4.04, 3.98, 1e6, 4.00e6, -0.03),
+                    ("510300", "2026-12-24", 4.00, 3.92, 4.01, 3.90, 1e6, 3.92e6, -0.08),
+                    ("510300", "2026-12-25", 3.93, 3.96, 3.98, 3.91, 1e6, 3.96e6, 0.04),
+                    ("510300", "2026-12-28", 3.96, 3.99, 4.00, 3.94, 1e6, 3.99e6, 0.03),
+                    # 518880: hold stop_loss=4.85 -> Day 1-2 above, Day 3 low=4.80 triggers auto_stopped
+                    ("518880", "2026-12-21", 5.00, 5.00, 5.02, 4.98, 1e6, 5.0e6, 0.0),
+                    ("518880", "2026-12-22", 4.98, 4.96, 5.00, 4.92, 1e6, 4.96e6, -0.04),
+                    ("518880", "2026-12-23", 4.96, 4.92, 4.97, 4.88, 1e6, 4.92e6, -0.04),
+                    ("518880", "2026-12-24", 4.90, 4.82, 4.92, 4.80, 1e6, 4.82e6, -0.10),
+                    ("518880", "2026-12-25", 4.83, 4.85, 4.86, 4.81, 1e6, 4.85e6, 0.03),
+                    ("518880", "2026-12-28", 4.85, 4.88, 4.90, 4.84, 1e6, 4.88e6, 0.03),
+                    # 511090: hold stop_loss=0.95 -> never breached across all 5 days
+                    ("511090", "2026-12-21", 1.00, 1.00, 1.01, 0.99, 1e6, 1.0e6, 0.0),
+                    ("511090", "2026-12-22", 1.00, 0.99, 1.01, 0.98, 1e6, 0.99e6, -0.01),
+                    ("511090", "2026-12-23", 0.99, 0.98, 1.00, 0.97, 1e6, 0.98e6, -0.01),
+                    ("511090", "2026-12-24", 0.98, 0.97, 0.99, 0.96, 1e6, 0.97e6, -0.01),
+                    ("511090", "2026-12-25", 0.97, 0.98, 0.99, 0.96, 1e6, 0.98e6, 0.01),
+                    ("511090", "2026-12-28", 0.98, 0.99, 1.00, 0.97, 1e6, 0.99e6, 0.01),
+                ],
+            )
+            ec.commit()
+            ec.close()
+
+            ldb = root / "ledger.db"
+            out = root / "out"
+
+            # Anchor on Day 0 (2026-12-21) and pre-seed initial positions for hold stop-loss tests
+            run_paper_trading(
+                config_path=paper_cfg, market_db_path=stock_mdb, ledger_db_path=ldb,
+                out_dir=out, etf_market_db_path=etf_db, as_of="2026-12-21", init_only=True,
+            )
+            c_seed = _read_ledger(ldb)
+            c_seed.executemany(
+                "INSERT INTO paper_position VALUES (?, ?, ?, ?, ?, ?, '2026-12-18', '2026-12-21')",
+                [
+                    ("bw_hold", "601225", "陕西煤业", 1000, 1000, 10.0),
+                    ("bw_hold", "688825", "长鑫科技", 1000, 1000, 20.0),
+                    ("bw_sup", "601225", "陕西煤业", 1000, 1000, 10.0),
+                    ("bw_sup_part", "601225", "陕西煤业", 1000, 1000, 10.0),
+                    ("ce_hold", "518880", "黄金ETF", 1000, 1000, 5.0),
+                    ("ce_hold", "511090", "30年国债ETF", 1000, 1000, 1.0),
+                ],
+            )
+            c_seed.commit()
+            c_seed.close()
+
+            # Submit initial Day 0 batches
+            _put_order(
+                out, "ce_carry", "20261221.json",
+                json.dumps({"as_of": "2026-12-21", "track": "C_etf_weekly", "decisions": [{"code": "510300", "action": "买入建仓", "trigger_price_high": 3.95, "requested_shares": 1000}]}),
+            )
+            _put_order(
+                out, "bw_hold", "20261221.json",
+                json.dumps({
+                    "as_of": "2026-12-21",
+                    "track": "B_weekly",
+                    "decisions": [
+                        {"code": "601225", "action": "持有不动", "stop_loss_price": 9.50},
+                        {"code": "688825", "action": "持有不动", "stop_loss_price": 18.00},
+                    ],
+                }),
+            )
+            _put_order(
+                out, "ce_hold", "20261221.json",
+                json.dumps({
+                    "as_of": "2026-12-21",
+                    "track": "C_etf_weekly",
+                    "decisions": [
+                        {"code": "518880", "action": "持有不动", "stop_loss_price": 4.85},
+                        {"code": "511090", "action": "持有不动", "stop_loss_price": 0.95},
+                    ],
+                }),
+            )
+            _put_order(
+                out, "bw_sup", "20261221.json",
+                json.dumps({
+                    "as_of": "2026-12-21",
+                    "track": "B_weekly",
+                    "decisions": [
+                        {"code": "601225", "action": "持有不动", "stop_loss_price": 9.50},
+                        {"code": "688981", "action": "买入建仓", "trigger_price_high": 48.0, "requested_shares": 200},
+                    ],
+                }),
+            )
+            _put_order(
+                out, "bw_sup_part", "20261221.json",
+                json.dumps({
+                    "as_of": "2026-12-21",
+                    "track": "B_weekly",
+                    "decisions": [
+                        {"code": "601225", "action": "持有不动", "stop_loss_price": 9.50},
+                        {"code": "688825", "action": "买入建仓", "order_type": "market", "requested_shares": 200},
+                        {"code": "688981", "action": "买入建仓", "trigger_price_high": 48.0, "requested_shares": 200},
+                    ],
+                }),
+            )
+
+            # Bug 3 pre-execution check: write bw_guard Day 0 inbox, then overwrite before Day 1 settlement
+            _put_order(
+                out, "bw_guard", "20261221.json",
+                json.dumps({
+                    "as_of": "2026-12-21",
+                    "track": "B_weekly",
+                    "decisions": [{"code": "601225", "action": "买入建仓", "order_type": "market", "requested_shares": 100}],
+                }),
+            )
+            run_paper_trading(
+                config_path=paper_cfg, market_db_path=stock_mdb, ledger_db_path=ldb,
+                out_dir=out, etf_market_db_path=etf_db, as_of="2026-12-21",
+            )
+            # Modify bw_guard Day 0 file BEFORE Day 1 settlement -> must cleanly update pending batch
+            _put_order(
+                out, "bw_guard", "20261221.json",
+                json.dumps({
+                    "as_of": "2026-12-21",
+                    "track": "B_weekly",
+                    "decisions": [
+                        {"code": "601225", "action": "买入建仓", "order_type": "market", "requested_shares": 200},
+                        {"code": "688825", "action": "买入建仓", "trigger_price_high": 19.0, "requested_shares": 200},
+                    ],
+                }),
+            )
+
+            # --- Day 1 (2026-12-22) ---
+            run_paper_trading(
+                config_path=paper_cfg, market_db_path=stock_mdb, ledger_db_path=ldb,
+                out_dir=out, etf_market_db_path=etf_db, as_of="2026-12-22",
+            )
+            c = _read_ledger(ldb)
+            self.assertEqual(c.execute("SELECT status FROM paper_order_batch WHERE account_id='ce_carry' AND as_of='2026-12-21'").fetchone()[0], "pending")
+            self.assertEqual(c.execute("SELECT status FROM paper_order_event WHERE account_id='ce_carry' AND code='510300'").fetchone()[0], "pending")
+            self.assertEqual(c.execute("SELECT status FROM paper_order_batch WHERE account_id='bw_hold' AND as_of='2026-12-21'").fetchone()[0], "pending")
+            self.assertEqual(
+                {r["code"]: r["status"] for r in c.execute("SELECT code, status FROM paper_order_event WHERE account_id='bw_hold'").fetchall()},
+                {"601225": "pending", "688825": "pending"},
+            )
+            self.assertEqual(c.execute("SELECT status FROM paper_order_batch WHERE account_id='ce_hold' AND as_of='2026-12-21'").fetchone()[0], "pending")
+            self.assertEqual(
+                {r["code"]: r["status"] for r in c.execute("SELECT code, status FROM paper_order_event WHERE account_id='ce_hold'").fetchall()},
+                {"518880": "pending", "511090": "pending"},
+            )
+            # bw_guard updated before Day 1 -> 601225 filled 200 shares on Day 1, 688825 still pending, batch pending
+            self.assertEqual(c.execute("SELECT message FROM paper_order_batch WHERE account_id='bw_guard' AND as_of='2026-12-21'").fetchone()[0], "updated_pending")
+            self.assertEqual(c.execute("SELECT status FROM paper_order_batch WHERE account_id='bw_guard' AND as_of='2026-12-21'").fetchone()[0], "pending")
+            self.assertEqual(
+                {r["code"]: (r["status"], r["fill_shares"]) for r in c.execute("SELECT code, status, fill_shares FROM paper_order_event WHERE account_id='bw_guard'").fetchall()},
+                {"601225": ("filled", 200), "688825": ("pending", 0)},
+            )
+            c.close()
+
+            # Before Day 2: tamper with bw_guard 20261221.json (new SHA) -> must be rejected as ignored_in_progress_batch!
+            _put_order(
+                out, "bw_guard", "20261221.json",
+                json.dumps({
+                    "as_of": "2026-12-21",
+                    "track": "B_weekly",
+                    "decisions": [
+                        {"code": "601225", "action": "买入建仓", "order_type": "market", "requested_shares": 500},
+                        {"code": "688825", "action": "买入建仓", "trigger_price_high": 19.0, "requested_shares": 400},
+                    ],
+                }),
+            )
+
+            # --- Day 2 (2026-12-23) ---
+            run_paper_trading(
+                config_path=paper_cfg, market_db_path=stock_mdb, ledger_db_path=ldb,
+                out_dir=out, etf_market_db_path=etf_db, as_of="2026-12-23",
+            )
+            c = _read_ledger(ldb)
+            self.assertEqual(c.execute("SELECT status FROM paper_order_batch WHERE account_id='ce_carry' AND as_of='2026-12-21'").fetchone()[0], "pending")
+            self.assertEqual(c.execute("SELECT status FROM paper_order_event WHERE account_id='ce_carry' AND code='510300'").fetchone()[0], "pending")
+            self.assertEqual(
+                {r["code"]: r["status"] for r in c.execute("SELECT code, status FROM paper_order_event WHERE account_id='bw_hold'").fetchall()},
+                {"601225": "pending", "688825": "pending"},
+            )
+            self.assertEqual(
+                {r["code"]: r["status"] for r in c.execute("SELECT code, status FROM paper_order_event WHERE account_id='ce_hold'").fetchall()},
+                {"518880": "pending", "511090": "pending"},
+            )
+            # Bug 3 assertions on Day 2: ignored_in_progress_batch recorded, 601225 traded only ONCE, 688825 fills 200 shares, batch settles
+            err_g = c.execute("SELECT error_code, error_message FROM paper_inbox_error WHERE account_id='bw_guard'").fetchall()
+            self.assertEqual(len(err_g), 1)
+            self.assertEqual(err_g[0]["error_code"], "ignored_in_progress_batch")
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM paper_trade WHERE account_id='bw_guard' AND code='601225'").fetchone()[0], 1)
+            ev_688825 = c.execute("SELECT status, exec_date, fill_shares FROM paper_order_event WHERE account_id='bw_guard' AND code='688825'").fetchone()
+            self.assertEqual((ev_688825["status"], ev_688825["exec_date"], ev_688825["fill_shares"]), ("filled", "2026-12-23", 200))
+            self.assertEqual(c.execute("SELECT status FROM paper_order_batch WHERE account_id='bw_guard' AND as_of='2026-12-21'").fetchone()[0], "settled")
+            c.close()
+
+            # Submit Week 2 (as_of Day 2 = 2026-12-23) for bw_sup and bw_sup_part before Day 3 settlement
+            _put_order(
+                out, "bw_sup", "20261223.json",
+                json.dumps({
+                    "as_of": "2026-12-23",
+                    "track": "B_weekly",
+                    "decisions": [{"code": "688825", "action": "买入建仓", "order_type": "market", "requested_shares": 200}],
+                }),
+            )
+            _put_order(
+                out, "bw_sup_part", "20261223.json",
+                json.dumps({
+                    "as_of": "2026-12-23",
+                    "track": "B_weekly",
+                    "decisions": [{"code": "688981", "action": "观望不动"}],
+                }),
+            )
+
+            # --- Day 3 (2026-12-24) ---
+            run_paper_trading(
+                config_path=paper_cfg, market_db_path=stock_mdb, ledger_db_path=ldb,
+                out_dir=out, etf_market_db_path=etf_db, as_of="2026-12-24",
+            )
+            c = _read_ledger(ldb)
+            # Bug 1: ce_carry fills on Day 3 and batch becomes settled
+            ce_ev = c.execute("SELECT status, exec_date, fill_price FROM paper_order_event WHERE account_id='ce_carry' AND code='510300'").fetchone()
+            self.assertEqual((ce_ev["status"], ce_ev["exec_date"]), ("filled", "2026-12-24"))
+            self.assertAlmostEqual(ce_ev["fill_price"], 3.95)
+            ce_b = c.execute("SELECT status, settled_date FROM paper_order_batch WHERE account_id='ce_carry' AND as_of='2026-12-21'").fetchone()
+            self.assertEqual((ce_b["status"], ce_b["settled_date"]), ("settled", "2026-12-24"))
+
+            # Bug 2 (B_weekly): 601225 auto_stopped on Day 3, 688825 still pending, batch still pending
+            bw_evs = {r["code"]: dict(r) for r in c.execute("SELECT * FROM paper_order_event WHERE account_id='bw_hold'").fetchall()}
+            self.assertEqual(bw_evs["601225"]["status"], "auto_stopped")
+            self.assertEqual(bw_evs["601225"]["exec_date"], "2026-12-24")
+            self.assertAlmostEqual(bw_evs["601225"]["fill_price"], 9.50)
+            self.assertEqual(bw_evs["688825"]["status"], "pending")
+            self.assertEqual(c.execute("SELECT status FROM paper_order_batch WHERE account_id='bw_hold' AND as_of='2026-12-21'").fetchone()[0], "pending")
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM paper_trade WHERE account_id='bw_hold' AND code='601225' AND side='SELL'").fetchone()[0], 1)
+
+            # Bug 2 (C_etf_weekly): 518880 auto_stopped on Day 3, 511090 still pending, batch still pending
+            ce_h_evs = {r["code"]: dict(r) for r in c.execute("SELECT * FROM paper_order_event WHERE account_id='ce_hold'").fetchall()}
+            self.assertEqual(ce_h_evs["518880"]["status"], "auto_stopped")
+            self.assertEqual(ce_h_evs["518880"]["exec_date"], "2026-12-24")
+            self.assertAlmostEqual(ce_h_evs["518880"]["fill_price"], 4.85)
+            self.assertEqual(ce_h_evs["511090"]["status"], "pending")
+            self.assertEqual(c.execute("SELECT status FROM paper_order_batch WHERE account_id='ce_hold' AND as_of='2026-12-21'").fetchone()[0], "pending")
+
+            # Bug 2 (Superseding): bw_sup Week 1 superseded on Day 3 -> hold=no_action, buy=expired, batch=expired; Week 2 fills!
+            w1_evs = {r["code"]: dict(r) for r in c.execute("SELECT * FROM paper_order_event WHERE account_id='bw_sup' AND as_of='2026-12-21'").fetchall()}
+            self.assertEqual((w1_evs["601225"]["status"], w1_evs["601225"]["exec_date"]), ("no_action", "2026-12-24"))
+            self.assertEqual((w1_evs["688981"]["status"], w1_evs["688981"]["exec_date"]), ("expired", "2026-12-24"))
+            w1_b = c.execute("SELECT status, message FROM paper_order_batch WHERE account_id='bw_sup' AND as_of='2026-12-21'").fetchone()
+            self.assertEqual(w1_b["status"], "expired")
+            self.assertIn("被新周批次 2026-12-23 替代", w1_b["message"])
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM paper_trade WHERE account_id='bw_sup' AND code='688981'").fetchone()[0], 0)
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM paper_trade WHERE account_id='bw_sup' AND code='601225'").fetchone()[0], 0)
+            w2_ev = c.execute("SELECT status, exec_date, fill_shares FROM paper_order_event WHERE account_id='bw_sup' AND as_of='2026-12-23'").fetchone()
+            self.assertEqual((w2_ev["status"], w2_ev["exec_date"], w2_ev["fill_shares"]), ("filled", "2026-12-24", 200))
+            self.assertEqual(c.execute("SELECT status FROM paper_order_batch WHERE account_id='bw_sup' AND as_of='2026-12-23'").fetchone()[0], "settled")
+
+            # Bug 2 (Superseding with prior fill): bw_sup_part Week 1 had 688825 filled -> Week 1 batch status='settled', hold='no_action', buy='expired'
+            w1p_evs = {r["code"]: dict(r) for r in c.execute("SELECT * FROM paper_order_event WHERE account_id='bw_sup_part' AND as_of='2026-12-21'").fetchall()}
+            self.assertEqual(w1p_evs["688825"]["status"], "filled")
+            self.assertEqual(w1p_evs["601225"]["status"], "no_action")
+            self.assertEqual(w1p_evs["688981"]["status"], "expired")
+            self.assertEqual(c.execute("SELECT status FROM paper_order_batch WHERE account_id='bw_sup_part' AND as_of='2026-12-21'").fetchone()[0], "settled")
+            c.close()
+
+            # --- Day 4 (2026-12-25) ---
+            run_paper_trading(
+                config_path=paper_cfg, market_db_path=stock_mdb, ledger_db_path=ldb,
+                out_dir=out, etf_market_db_path=etf_db, as_of="2026-12-25",
+            )
+            c = _read_ledger(ldb)
+            self.assertEqual(c.execute("SELECT status FROM paper_order_event WHERE account_id='bw_hold' AND code='688825'").fetchone()[0], "pending")
+            self.assertEqual(c.execute("SELECT status FROM paper_order_batch WHERE account_id='bw_hold' AND as_of='2026-12-21'").fetchone()[0], "pending")
+            self.assertEqual(c.execute("SELECT status FROM paper_order_event WHERE account_id='ce_hold' AND code='511090'").fetchone()[0], "pending")
+            self.assertEqual(c.execute("SELECT status FROM paper_order_batch WHERE account_id='ce_hold' AND as_of='2026-12-21'").fetchone()[0], "pending")
+            c.close()
+
+            # --- Day 5 (2026-12-28) ---
+            run_paper_trading(
+                config_path=paper_cfg, market_db_path=stock_mdb, ledger_db_path=ldb,
+                out_dir=out, etf_market_db_path=etf_db, as_of="2026-12-28",
+            )
+            c = _read_ledger(ldb)
+            bw_d5 = c.execute("SELECT status, exec_date FROM paper_order_event WHERE account_id='bw_hold' AND code='688825'").fetchone()
+            self.assertEqual((bw_d5["status"], bw_d5["exec_date"]), ("no_action", "2026-12-28"))
+            self.assertEqual(c.execute("SELECT status, settled_date FROM paper_order_batch WHERE account_id='bw_hold' AND as_of='2026-12-21'").fetchone()[:], ("settled", "2026-12-28"))
+
+            ce_d5 = c.execute("SELECT status, exec_date FROM paper_order_event WHERE account_id='ce_hold' AND code='511090'").fetchone()
+            self.assertEqual((ce_d5["status"], ce_d5["exec_date"]), ("no_action", "2026-12-28"))
+            self.assertEqual(c.execute("SELECT status, settled_date FROM paper_order_batch WHERE account_id='ce_hold' AND as_of='2026-12-21'").fetchone()[:], ("settled", "2026-12-28"))
+            c.close()
+
+    def test_20_account_id_mismatch_guard_and_template_field(self):
+        # 1. parse_order_document: missing account_id -> None; valid -> stripped; invalid -> ValueError
+        base_doc = {"as_of": "2026-12-24", "decisions": [{"code": "601225", "action": "观望不动"}]}
+        self.assertIsNone(parse_order_document(json.dumps(base_doc))["account_id"])
+        valid_doc = dict(base_doc, account_id="  deyong_daily  ")
+        self.assertEqual(parse_order_document(json.dumps(valid_doc))["account_id"], "deyong_daily")
+        with self.assertRaises(ValueError):
+            parse_order_document(json.dumps(dict(base_doc, account_id=123)))
+        with self.assertRaises(ValueError):
+            parse_order_document(json.dumps(dict(base_doc, account_id="../evil")))
+
+        # 2. Inbox ingest mismatch guard + matching account still settles + submit_order_file guard + template field
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = _write_configs(root)
+            mdb = _create_market_db(
+                root / "market.db",
+                stocks=[("601225", "陕西煤业")],
+                bars=[
+                    ("601225", "2026-12-24", 20.0, 20.0, 20.2, 19.8, 1e6, 0.0),
+                    ("601225", "2026-12-25", 20.0, 20.5, 20.6, 19.9, 1e6, 0.5),
+                ],
+            )
+            ldb = root / "ledger.db"
+            out = root / "out"
+            run_paper_trading(
+                config_path=cfg, market_db_path=mdb, ledger_db_path=ldb, out_dir=out, as_of="2026-12-24", init_only=True
+            )
+
+            # Template contains account_id for each account
+            tpl_daily = json.loads(
+                (out / "accounts" / "deyong_daily" / "orders_inbox" / "TEMPLATE_ORDER.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(tpl_daily.get("account_id"), "deyong_daily")
+            self.assertEqual(next(iter(tpl_daily.keys())), "account_id")
+
+            # Drop mismatched account_id order into deyong_daily/orders_inbox/
+            _put_order(
+                out,
+                "deyong_daily",
+                "order_20261224.json",
+                json.dumps(
+                    {
+                        "account_id": "deyong_weekly",
+                        "as_of": "2026-12-24",
+                        "decisions": [{"code": "601225", "action": "买入建仓", "order_type": "market", "requested_shares": 100}],
+                    }
+                ),
+            )
+            # Drop matching account_id order into partner_daily/orders_inbox/
+            _put_order(
+                out,
+                "partner_daily",
+                "order_20261224.json",
+                json.dumps(
+                    {
+                        "account_id": "partner_daily",
+                        "as_of": "2026-12-24",
+                        "decisions": [{"code": "601225", "action": "买入建仓", "order_type": "market", "requested_shares": 100}],
+                    }
+                ),
+            )
+
+            # submit_order_file must raise PaperError on mismatch
+            bad_file = root / "bad_order.json"
+            bad_file.write_text(
+                json.dumps(
+                    {
+                        "account_id": "partner_daily",
+                        "as_of": "2026-12-24",
+                        "decisions": [{"code": "601225", "action": "观望不动"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(PaperError):
+                submit_order_file(config_path=cfg, account_id="deyong_daily", order_file=bad_file, out_dir=out)
+
+            run_paper_trading(
+                config_path=cfg, market_db_path=mdb, ledger_db_path=ldb, out_dir=out, as_of="2026-12-25"
+            )
+            conn = _read_ledger(ldb)
+            try:
+                errs = conn.execute(
+                    "SELECT error_code, error_message FROM paper_inbox_error WHERE account_id='deyong_daily'"
+                ).fetchall()
+                self.assertEqual(len(errs), 1)
+                self.assertEqual(errs[0]["error_code"], "account_id_mismatch")
+                self.assertEqual(
+                    conn.execute("SELECT COUNT(*) FROM paper_order_batch WHERE account_id='deyong_daily'").fetchone()[0],
+                    0,
+                )
+                self.assertEqual(
+                    conn.execute("SELECT COUNT(*) FROM paper_trade WHERE account_id='deyong_daily'").fetchone()[0],
+                    0,
+                )
+                # Matching account settles normally
+                self.assertEqual(
+                    conn.execute("SELECT COUNT(*) FROM paper_trade WHERE account_id='partner_daily'").fetchone()[0],
+                    1,
+                )
+            finally:
+                conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,835 @@
+/**
+ * A 股 / ETF 模拟盘「零 API Token」云端订单桥接器（Google Apps Script V8）
+ *
+ * 定位：仅做免费云端搬运与格式转换（不调用付费大模型 API、不执行撮合、不修改行情或账本）。
+ * 三路兜底：
+ *   - 通道 A（纯文本直通）：各账户 orders_inbox/ 下已有的 .json/.md/.txt 原样保留，不碰 mtime。
+ *   - 通道 B1（收件箱 Google Doc）：扫描各账户 orders_inbox/ 下的 Google Doc，
+ *              提取末尾有效 ```json 块并校验，写入纯文本 order_YYYYMMDD.json，
+ *              随后将原 Doc 移至同级 processed_gdocs/（解析失败移至 failed_gdocs/ 并告警）。
+ *   - 通道 B2（根目录命名 Google Doc）：扫描 stock_data_reports/ 根目录及「我的云端硬盘」根目录
+ *              中严格匹配 ORDER_<account_id>_YYYYMMDD* 命名规则的 Google Doc，路由入对应收件箱并归档。
+ *   - 通道 C（Gmail 定时任务邮件）：检索带 [ORDER] 标题或同时含 "decisions"/"as_of" 的未处理邮件，
+ *              按 JSON account_id -> 标题 [ORDER][<account_id>] -> SENDER_TO_ACCOUNT 路由入箱并打标防重。
+ *
+ * 幂等保护：目标 orders_inbox/ 一旦已存在同 as_of 的纯文本订单文件，绝不覆盖、绝不重复写入第二份文件。
+ * 盘前巡检：北京时间工作日 08:xx 触发时，核查 dailyRequired 账户是否缺单，异常/缺单汇总发送邮件提醒。
+ *
+ * 部署步骤：见 docs/operations/zero-api-auto-trading-setup.md
+ */
+
+const CONFIG = {
+  ROOT_FOLDER_NAME: "stock_data_reports",
+  ROOT_FOLDER_ID: "",
+  PAPER_SUBPATH: ["paper_trading", "accounts"],
+  ACCOUNTS: {
+    deyong_daily: { track: "A_daily", dailyRequired: true },
+    deyong_weekly: { track: "B_weekly", dailyRequired: false },
+    deyong_etf_weekly: { track: "C_etf_weekly", dailyRequired: false },
+    liuhongjing_daily: { track: "A_daily", dailyRequired: true },
+    xukai_daily: { track: "A_daily", dailyRequired: true },
+  },
+  SENDER_TO_ACCOUNT: {
+    // 示例："partner@example.com": "liuhongjing_daily",
+  },
+  GMAIL_SEARCH_QUERY: '(subject:"[ORDER]" OR ("decisions" AND "as_of")) -label:stock_orders_processed newer_than:7d',
+  PROCESSED_GMAIL_LABEL: "stock_orders_processed",
+  ERROR_GMAIL_LABEL: "stock_orders_error",
+  TIMEZONE: "Asia/Shanghai",
+  ADMIN_ALERT_EMAIL: "",
+  MISSING_ALERT_HOUR_SHANGHAI: 8,
+};
+
+const VALID_ACTIONS = [
+  "买入建仓",
+  "逢低加仓",
+  "持有不动",
+  "逢高减仓",
+  "清仓止损",
+  "观望不动",
+];
+
+const _ACCOUNT_ID_RE = /^[a-zA-Z0-9_-]+$/;
+const _VALID_PLAIN_EXT_RE = /\.(json|md|txt)$/i;
+const _BRIEF_DATE_RE = /数据交易日\*{0,2}[：:]\s*`?(\d{4}-\d{2}-\d{2})`?/;
+const _FENCE_RE = /```(?:json)?\s*([\s\S]*?)```/gi;
+const _FILENAME_ORDER_RE = /^ORDER_([a-zA-Z0-9_-]+)_(\d{8})(?:[^a-zA-Z0-9].*)?$/i;
+const _SUBJECT_ORDER_RE = /\[ORDER\]\s*\[([a-zA-Z0-9_-]+)\]/i;
+const _EMAIL_ANGLE_RE = /<([^<>@\s]+@[^<>@\s]+)>/;
+const _EMAIL_PLAIN_RE = /([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/;
+
+// ============================================================================
+// 纯函数工具层（零 GAS 全局依赖，支持 Node.js 直接单元测试）
+// ============================================================================
+
+/**
+ * 校验 YYYY-MM-DD 是否为真实公历日期（拒绝 2026-02-30 等非法日期）。
+ */
+function isValidIsoDate(s) {
+  if (typeof s !== "string") return false;
+  const trimmed = s.trim();
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (!m) return false;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return (
+    dt.getUTCFullYear() === year &&
+    dt.getUTCMonth() === month - 1 &&
+    dt.getUTCDate() === day
+  );
+}
+
+/**
+ * 规范化 6 位证券代码（允许可选 .SH / .SZ / .BJ 后缀）。
+ */
+function normalizeCode(raw) {
+  if (typeof raw !== "string" && typeof raw !== "number") {
+    throw new Error("code 必须为 6 位数字字符串");
+  }
+  const s = String(raw).trim().toUpperCase();
+  const stripped = s.replace(/\.(SH|SZ|BJ)$/, "");
+  if (!/^\d{6}$/.test(stripped)) {
+    throw new Error("非法证券代码：" + raw);
+  }
+  return stripped;
+}
+
+/**
+ * 清理 Google Doc / Gmail 正文中常见的零宽字符、BOM、不间断空格与 CRLF。
+ */
+function sanitizeDocText(text) {
+  if (typeof text !== "string") return "";
+  return text
+    .replace(/[\ufeff\u200b]/g, "")
+    .replace(/\u00a0/g, " ")
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n");
+}
+
+/**
+ * 从纯 JSON 或含 ```json 代码块的文本中提取最后一个含 as_of 与 decisions 的有效对象。
+ */
+function extractOrderJsonFromText(text) {
+  const clean = sanitizeDocText(text);
+  if (!clean.trim()) {
+    throw new Error("文本内容为空");
+  }
+
+  const blocks = [];
+  const re = new RegExp(_FENCE_RE.source, _FENCE_RE.flags);
+  let match;
+  while ((match = re.exec(clean)) !== null) {
+    blocks.push(match[1]);
+  }
+
+  let lastErr = null;
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const candidate = blocks[i].trim();
+    if (!candidate) continue;
+    try {
+      const parsed = JSON.parse(candidate);
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed) &&
+        Object.prototype.hasOwnProperty.call(parsed, "as_of") &&
+        Array.isArray(parsed.decisions)
+      ) {
+        return parsed;
+      }
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  const stripped = clean.trim();
+  if (stripped.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(stripped);
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed) &&
+        Object.prototype.hasOwnProperty.call(parsed, "as_of") &&
+        Array.isArray(parsed.decisions)
+      ) {
+        return parsed;
+      }
+      throw new Error("JSON 对象缺少 as_of 或 decisions 数组");
+    } catch (err) {
+      throw new Error("JSON 解析失败：" + (err && err.message ? err.message : String(err)));
+    }
+  }
+
+  const detail = lastErr ? "（" + lastErr.message + "）" : "";
+  throw new Error("未找到含 as_of 与 decisions 字段的有效 ```json 代码块" + detail);
+}
+
+/**
+ * 校验订单 JSON 结构与核心字段，返回规范化浅拷贝对象。
+ */
+function validateOrderPayload(parsed, knownAccounts) {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("挂单 JSON 根节点必须为对象");
+  }
+  if (!isValidIsoDate(parsed.as_of)) {
+    throw new Error("非法或缺失 as_of 日期：" + String(parsed.as_of));
+  }
+  const asOf = parsed.as_of.trim();
+
+  if (!Array.isArray(parsed.decisions)) {
+    throw new Error("decisions 必须为数组");
+  }
+
+  let normalizedAccountId = null;
+  if (parsed.account_id !== undefined && parsed.account_id !== null) {
+    if (typeof parsed.account_id !== "string") {
+      throw new Error("account_id 必须为字符串");
+    }
+    const trimmedAid = parsed.account_id.trim();
+    if (trimmedAid) {
+      if (!_ACCOUNT_ID_RE.test(trimmedAid)) {
+        throw new Error("非法 account_id：" + trimmedAid);
+      }
+      if (knownAccounts && !Object.prototype.hasOwnProperty.call(knownAccounts, trimmedAid)) {
+        throw new Error("未知 account_id：" + trimmedAid);
+      }
+      normalizedAccountId = trimmedAid;
+    }
+  }
+
+  const seenCodes = new Set();
+  const normalizedDecisions = parsed.decisions.map(function (item, idx) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new Error("decisions[" + idx + "] 必须为对象");
+    }
+    const code = normalizeCode(item.code);
+    if (seenCodes.has(code)) {
+      throw new Error("decisions 中存在重复标的：" + code);
+    }
+    seenCodes.add(code);
+    const action = typeof item.action === "string" ? item.action.trim() : "";
+    if (VALID_ACTIONS.indexOf(action) === -1) {
+      throw new Error("decisions[" + idx + "] (" + code + ") 非法 action：" + String(item.action));
+    }
+    const outItem = Object.assign({}, item, {
+      code: code,
+      action: action,
+    });
+    return outItem;
+  });
+
+  const result = Object.assign({}, parsed, {
+    as_of: asOf,
+    decisions: normalizedDecisions,
+  });
+  if (normalizedAccountId !== null) {
+    result.account_id = normalizedAccountId;
+  }
+  return result;
+}
+
+/**
+ * 从 Google Doc 文件名解析 ORDER_<account_id>_YYYYMMDD 约定。
+ */
+function parseAccountFromFilename(filename) {
+  if (typeof filename !== "string") return null;
+  const m = _FILENAME_ORDER_RE.exec(filename.trim());
+  if (!m) return null;
+  return {
+    accountId: m[1],
+    dateTag: m[2],
+  };
+}
+
+/**
+ * 从邮件标题解析 [ORDER][<account_id>] 标记。
+ */
+function parseAccountFromSubject(subject) {
+  if (typeof subject !== "string") return null;
+  const m = _SUBJECT_ORDER_RE.exec(subject);
+  return m ? m[1] : null;
+}
+
+/**
+ * 从 From 邮件头提取小写邮箱地址。
+ */
+function extractEmailAddress(fromHeader) {
+  if (typeof fromHeader !== "string") return "";
+  const angle = _EMAIL_ANGLE_RE.exec(fromHeader);
+  if (angle) return angle[1].trim().toLowerCase();
+  const plain = _EMAIL_PLAIN_RE.exec(fromHeader);
+  return plain ? plain[1].trim().toLowerCase() : "";
+}
+
+/**
+ * 按优先级解析目标账户 ID，并强制拦截 JSON account_id 与目录账户不一致的串户风险。
+ * 优先级：parsed.account_id -> folderAccountId -> filenameAccountId -> subjectAccountId -> SENDER_TO_ACCOUNT[email]
+ */
+function resolveTargetAccountId(parsed, context, config) {
+  const ctx = context || {};
+  const cfg = config || CONFIG;
+  const accounts = cfg.ACCOUNTS || {};
+  const senderMap = cfg.SENDER_TO_ACCOUNT || {};
+
+  const jsonAid =
+    parsed && typeof parsed.account_id === "string" && parsed.account_id.trim()
+      ? parsed.account_id.trim()
+      : null;
+  const folderAid =
+    typeof ctx.folderAccountId === "string" && ctx.folderAccountId.trim()
+      ? ctx.folderAccountId.trim()
+      : null;
+
+  if (jsonAid && folderAid && jsonAid !== folderAid) {
+    throw new Error(
+      "account_id 不一致：JSON 声明为 " + jsonAid + "，但位于账户目录 " + folderAid
+    );
+  }
+
+  let senderAid = null;
+  if (ctx.senderEmail) {
+    const emailKey = String(ctx.senderEmail).trim().toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(senderMap, emailKey)) {
+      senderAid = senderMap[emailKey];
+    }
+  }
+
+  const candidates = [
+    jsonAid,
+    folderAid,
+    ctx.filenameAccountId || null,
+    ctx.subjectAccountId || null,
+    senderAid,
+  ];
+  for (let i = 0; i < candidates.length; i++) {
+    const aid = candidates[i];
+    if (aid && Object.prototype.hasOwnProperty.call(accounts, aid)) {
+      return aid;
+    }
+  }
+  return null;
+}
+
+/**
+ * 从 stock_analysis_report_latest.md 提取权威数据交易日。
+ */
+function extractLatestBriefDate(mdText) {
+  if (typeof mdText !== "string") return null;
+  const m = _BRIEF_DATE_RE.exec(mdText);
+  if (!m) return null;
+  return isValidIsoDate(m[1]) ? m[1] : null;
+}
+
+/**
+ * 判断 orders_inbox/ 已有纯文本文件列表中是否已存在目标 as_of 的指令（防覆盖、保 mtime）。
+ */
+function hasExistingOrderForDate(existingFiles, targetAsOf) {
+  if (!Array.isArray(existingFiles) || !isValidIsoDate(targetAsOf)) return false;
+  const dateTag = targetAsOf.trim().replace(/-/g, "");
+  for (let i = 0; i < existingFiles.length; i++) {
+    const entry = existingFiles[i];
+    if (!entry || typeof entry.name !== "string") continue;
+    const upper = entry.name.toUpperCase();
+    if (upper.startsWith("TEMPLATE_") || upper.startsWith("README") || upper.startsWith("EXAMPLE")) {
+      continue;
+    }
+    if (entry.name.startsWith(".") || !_VALID_PLAIN_EXT_RE.test(entry.name)) {
+      continue;
+    }
+    if (entry.name.indexOf(dateTag) !== -1) {
+      return true;
+    }
+    if (typeof entry.content === "string" && entry.content.trim()) {
+      try {
+        const parsed = extractOrderJsonFromText(entry.content);
+        if (parsed && parsed.as_of === targetAsOf.trim()) {
+          return true;
+        }
+      } catch (_err) {
+        // 忽略无关坏文件，交由本地引擎统一隔离
+      }
+    }
+  }
+  return false;
+}
+
+// ============================================================================
+// GAS 编排层（DriveApp / DocumentApp / GmailApp / MailApp / ScriptApp）
+// ============================================================================
+
+/**
+ * 定时触发器主入口（正式写入模式）。
+ */
+function runOrderBridge() {
+  return runOrderBridgeInternal({ dryRun: false });
+}
+
+/**
+ * 演练预览入口：不创建文件、不移动文档、不打 Gmail 标签、不发告警邮件，仅输出日志。
+ */
+function dryRunPreview() {
+  const result = runOrderBridgeInternal({ dryRun: true });
+  Logger.log(JSON.stringify(result, null, 2));
+  return result;
+}
+
+/**
+ * 清理旧的 runOrderBridge 触发器并安装北京时间 20:00 / 21:30 / 08:50 三个每日触发器。
+ */
+function setupDailyTriggers() {
+  const existing = ScriptApp.getProjectTriggers();
+  let removed = 0;
+  for (let i = 0; i < existing.length; i++) {
+    if (existing[i].getHandlerFunction() === "runOrderBridge") {
+      ScriptApp.deleteTrigger(existing[i]);
+      removed++;
+    }
+  }
+  const schedules = [
+    { hour: 20, minute: 0 },
+    { hour: 21, minute: 30 },
+    { hour: 8, minute: 50 },
+  ];
+  for (let j = 0; j < schedules.length; j++) {
+    const s = schedules[j];
+    ScriptApp.newTrigger("runOrderBridge")
+      .timeBased()
+      .everyDays(1)
+      .inTimezone(CONFIG.TIMEZONE)
+      .atHour(s.hour)
+      .nearMinute(s.minute)
+      .create();
+  }
+  Logger.log(
+    "触发器已重置：删除旧触发器 " +
+      removed +
+      " 个，新增 " +
+      schedules.length +
+      " 个（Asia/Shanghai 20:00 / 21:30 / 08:50）"
+  );
+}
+
+function _getRootFolder() {
+  if (CONFIG.ROOT_FOLDER_ID && CONFIG.ROOT_FOLDER_ID.trim()) {
+    return DriveApp.getFolderById(CONFIG.ROOT_FOLDER_ID.trim());
+  }
+  const it = DriveApp.getFoldersByName(CONFIG.ROOT_FOLDER_NAME);
+  if (!it.hasNext()) {
+    throw new Error("未在 Google Drive 中找到根目录：" + CONFIG.ROOT_FOLDER_NAME);
+  }
+  const first = it.next();
+  if (it.hasNext()) {
+    Logger.log(
+      "警告：发现多个名为 " +
+        CONFIG.ROOT_FOLDER_NAME +
+        " 的目录，当前使用第一个 (" +
+        first.getId() +
+        ")；建议填写 CONFIG.ROOT_FOLDER_ID 精确锁定。"
+    );
+  }
+  return first;
+}
+
+function _getChildFolder(parent, name, createIfMissing) {
+  const it = parent.getFoldersByName(name);
+  if (it.hasNext()) return it.next();
+  if (createIfMissing) return parent.createFolder(name);
+  return null;
+}
+
+function _getOrCreateLabel(name) {
+  let label = GmailApp.getUserLabelByName(name);
+  if (!label) {
+    label = GmailApp.createLabel(name);
+  }
+  return label;
+}
+
+function _listExistingPlainFiles(inboxFolder) {
+  const files = [];
+  const it = inboxFolder.getFiles();
+  while (it.hasNext()) {
+    const f = it.next();
+    if (f.getMimeType() === MimeType.GOOGLE_DOCS || f.getMimeType() === MimeType.GOOGLE_SHEETS) {
+      continue;
+    }
+    const name = f.getName();
+    if (name.startsWith(".") || !_VALID_PLAIN_EXT_RE.test(name)) continue;
+    const upper = name.toUpperCase();
+    if (upper.startsWith("TEMPLATE_") || upper.startsWith("README") || upper.startsWith("EXAMPLE")) {
+      continue;
+    }
+    let content = "";
+    try {
+      content = f.getBlob().getDataAsString("UTF-8");
+    } catch (_err) {
+      content = "";
+    }
+    files.push({ name: name, content: content });
+  }
+  return files;
+}
+
+function _writeOrderJsonIfAbsent(inboxFolder, existingFiles, payload, sourceDesc, dryRun) {
+  const targetAsOf = payload.as_of;
+  if (hasExistingOrderForDate(existingFiles, targetAsOf)) {
+    return { written: false, reason: "already_exists", filename: "order_" + targetAsOf.replace(/-/g, "") + ".json" };
+  }
+  const filename = "order_" + targetAsOf.replace(/-/g, "") + ".json";
+  const body = JSON.stringify(payload, null, 2) + "\n";
+  if (!dryRun) {
+    inboxFolder.createFile(filename, body, MimeType.PLAIN_TEXT);
+  }
+  existingFiles.push({ name: filename, content: body });
+  Logger.log(
+    (dryRun ? "[DRY-RUN] 将写入 " : "[已写入] ") +
+      filename +
+      "（来源：" +
+      sourceDesc +
+      "）"
+  );
+  return { written: true, reason: "created", filename: filename };
+}
+
+function _getShanghaiClock() {
+  const now = new Date();
+  const dateStr = Utilities.formatDate(now, CONFIG.TIMEZONE, "yyyy-MM-dd");
+  const hourStr = Utilities.formatDate(now, CONFIG.TIMEZONE, "HH");
+  const dowStr = Utilities.formatDate(now, CONFIG.TIMEZONE, "u"); // 1=Mon .. 7=Sun
+  return {
+    dateStr: dateStr,
+    hour: Number(hourStr),
+    isoDayOfWeek: Number(dowStr),
+  };
+}
+
+function _processGdocFile(file, context, accountFolder, inboxFolder, existingFiles, alerts, summary, dryRun) {
+  const name = file.getName();
+  const processedFolderName = "processed_gdocs";
+  const failedFolderName = "failed_gdocs";
+  try {
+    const rawText = DocumentApp.openById(file.getId()).getBody().getText();
+    const extracted = extractOrderJsonFromText(rawText);
+    const validated = validateOrderPayload(extracted, CONFIG.ACCOUNTS);
+    const resolvedAid = resolveTargetAccountId(validated, context, CONFIG);
+    if (!resolvedAid) {
+      throw new Error("无法解析目标账户 ID：" + name);
+    }
+    if (!validated.account_id) {
+      validated.account_id = resolvedAid;
+    }
+    const targetFolder = accountFolder;
+    const targetInbox = inboxFolder;
+    const res = _writeOrderJsonIfAbsent(
+      targetInbox,
+      existingFiles,
+      validated,
+      "gdoc:" + name,
+      dryRun
+    );
+    if (res.written) {
+      summary.written.push(resolvedAid + "/" + res.filename);
+    } else {
+      summary.skipped.push(resolvedAid + "/" + res.filename + " (" + res.reason + ")");
+    }
+    if (!dryRun) {
+      const processedDir = _getChildFolder(targetFolder, processedFolderName, true);
+      file.moveTo(processedDir);
+    }
+  } catch (err) {
+    const msg = "Google Doc 处理失败 [" + name + "]：" + (err && err.message ? err.message : String(err));
+    alerts.push(msg);
+    summary.errors.push(msg);
+    Logger.log(msg);
+    if (!dryRun && accountFolder) {
+      const failedDir = _getChildFolder(accountFolder, failedFolderName, true);
+      file.moveTo(failedDir);
+    }
+  }
+}
+
+function checkMissingDailyOrders(rootFolder, accountStateMap, dryRun) {
+  const clock = _getShanghaiClock();
+  const isWeekday = clock.isoDayOfWeek >= 1 && clock.isoDayOfWeek <= 5;
+  if (!isWeekday || clock.hour !== CONFIG.MISSING_ALERT_HOUR_SHANGHAI) {
+    return [];
+  }
+  const it = rootFolder.getFilesByName("stock_analysis_report_latest.md");
+  if (!it.hasNext()) {
+    return ["盘前巡检：未找到 stock_analysis_report_latest.md，无法核查日线缺单"];
+  }
+  const briefFile = it.next();
+  const ageDays = (Date.now() - briefFile.getLastUpdated().getTime()) / (24 * 3600 * 1000);
+  if (ageDays > 4) {
+    return [];
+  }
+  const briefText = briefFile.getBlob().getDataAsString("UTF-8");
+  const latestBriefDate = extractLatestBriefDate(briefText);
+  if (!latestBriefDate || latestBriefDate >= clock.dateStr) {
+    return [];
+  }
+  const missing = [];
+  const aids = Object.keys(CONFIG.ACCOUNTS);
+  for (let i = 0; i < aids.length; i++) {
+    const aid = aids[i];
+    if (!CONFIG.ACCOUNTS[aid].dailyRequired) continue;
+    const state = accountStateMap[aid];
+    if (!state) {
+      missing.push("盘前缺单提醒：未找到账户目录 " + aid);
+      continue;
+    }
+    if (!hasExistingOrderForDate(state.existingFiles, latestBriefDate)) {
+      missing.push(
+        "盘前缺单提醒：账户 " +
+          aid +
+          " 尚未收到底稿日 " +
+          latestBriefDate +
+          " 的交易指令（" +
+          (dryRun ? "DRY-RUN" : "请于 09:25 前补投") +
+          "）"
+      );
+    }
+  }
+  return missing;
+}
+
+function runOrderBridgeInternal(options) {
+  const dryRun = Boolean(options && options.dryRun);
+  const alerts = [];
+  const summary = {
+    dryRun: dryRun,
+    timestamp: Utilities.formatDate(new Date(), CONFIG.TIMEZONE, "yyyy-MM-dd HH:mm:ss"),
+    written: [],
+    skipped: [],
+    errors: [],
+    missingAlerts: [],
+  };
+
+  const rootFolder = _getRootFolder();
+  let accountsRoot = rootFolder;
+  for (let i = 0; i < CONFIG.PAPER_SUBPATH.length; i++) {
+    const next = _getChildFolder(accountsRoot, CONFIG.PAPER_SUBPATH[i], false);
+    if (!next) {
+      throw new Error("未找到模拟盘账户路径：" + CONFIG.PAPER_SUBPATH.join("/"));
+    }
+    accountsRoot = next;
+  }
+
+  // 预加载所有已配置账户目录与收件箱纯文本快照（通道 A：纯文本直通，绝不改动 mtime）
+  const accountStateMap = {};
+  const accountIds = Object.keys(CONFIG.ACCOUNTS);
+  for (let a = 0; a < accountIds.length; a++) {
+    const aid = accountIds[a];
+    const accFolder = _getChildFolder(accountsRoot, aid, false);
+    if (!accFolder) continue;
+    const inboxFolder = _getChildFolder(accFolder, "orders_inbox", !dryRun);
+    if (!inboxFolder) continue;
+    accountStateMap[aid] = {
+      accountFolder: accFolder,
+      inboxFolder: inboxFolder,
+      existingFiles: _listExistingPlainFiles(inboxFolder),
+    };
+  }
+
+  // 通道 B1：各账户 orders_inbox/ 内的 Google Doc
+  for (let a = 0; a < accountIds.length; a++) {
+    const aid = accountIds[a];
+    const state = accountStateMap[aid];
+    if (!state) continue;
+    const gdocs = [];
+    const fit = state.inboxFolder.getFiles();
+    while (fit.hasNext()) {
+      const f = fit.next();
+      if (f.getMimeType() === MimeType.GOOGLE_DOCS) {
+        gdocs.push(f);
+      }
+    }
+    for (let g = 0; g < gdocs.length; g++) {
+      const meta = parseAccountFromFilename(gdocs[g].getName());
+      _processGdocFile(
+        gdocs[g],
+        {
+          folderAccountId: aid,
+          filenameAccountId: meta ? meta.accountId : null,
+        },
+        state.accountFolder,
+        state.inboxFolder,
+        state.existingFiles,
+        alerts,
+        summary,
+        dryRun
+      );
+    }
+  }
+
+  // 通道 B2：stock_data_reports/ 根目录及 My Drive 根目录中严格匹配 ORDER_<account_id>_YYYYMMDD 的 Google Doc
+  const rootSearchFolders = [rootFolder, DriveApp.getRootFolder()];
+  const seenDocIds = {};
+  for (let r = 0; r < rootSearchFolders.length; r++) {
+    const folder = rootSearchFolders[r];
+    const fit = folder.getFilesByType(MimeType.GOOGLE_DOCS);
+    while (fit.hasNext()) {
+      const f = fit.next();
+      const fid = f.getId();
+      if (seenDocIds[fid]) continue;
+      const meta = parseAccountFromFilename(f.getName());
+      if (!meta || !Object.prototype.hasOwnProperty.call(CONFIG.ACCOUNTS, meta.accountId)) {
+        continue;
+      }
+      seenDocIds[fid] = true;
+      const state = accountStateMap[meta.accountId];
+      if (!state) continue;
+      _processGdocFile(
+        f,
+        {
+          filenameAccountId: meta.accountId,
+        },
+        state.accountFolder,
+        state.inboxFolder,
+        state.existingFiles,
+        alerts,
+        summary,
+        dryRun
+      );
+    }
+  }
+
+  // 通道 C：Gmail 定时任务邮件（Gemini / ChatGPT Tasks / 伙伴邮件）
+  const processedLabel = dryRun ? null : _getOrCreateLabel(CONFIG.PROCESSED_GMAIL_LABEL);
+  const errorLabel = dryRun ? null : _getOrCreateLabel(CONFIG.ERROR_GMAIL_LABEL);
+  const threads = GmailApp.search(CONFIG.GMAIL_SEARCH_QUERY, 0, 50);
+  for (let t = 0; t < threads.length; t++) {
+    const thread = threads[t];
+    const messages = thread.getMessages();
+    let threadHandled = false;
+    let threadFailed = false;
+    for (let m = messages.length - 1; m >= 0; m--) {
+      const msg = messages[m];
+      const subject = msg.getSubject() || "";
+      const hasOrderTag = /\[ORDER\]/i.test(subject);
+      const subjectAid = parseAccountFromSubject(subject);
+      const senderEmail = extractEmailAddress(msg.getFrom() || "");
+      const bodyText = msg.getPlainBody() || "";
+
+      let extracted;
+      try {
+        extracted = extractOrderJsonFromText(bodyText);
+      } catch (err) {
+        if (hasOrderTag) {
+          const eMsg = "Gmail 订单解析失败 [" + subject + "]：" + (err && err.message ? err.message : String(err));
+          alerts.push(eMsg);
+          summary.errors.push(eMsg);
+          threadFailed = true;
+        }
+        continue;
+      }
+
+      let validated;
+      let resolvedAid;
+      try {
+        validated = validateOrderPayload(extracted, CONFIG.ACCOUNTS);
+        resolvedAid = resolveTargetAccountId(
+          validated,
+          { subjectAccountId: subjectAid, senderEmail: senderEmail },
+          CONFIG
+        );
+      } catch (err) {
+        const eMsg = "Gmail 订单校验失败 [" + subject + "]：" + (err && err.message ? err.message : String(err));
+        alerts.push(eMsg);
+        summary.errors.push(eMsg);
+        threadFailed = true;
+        continue;
+      }
+
+      if (!resolvedAid) {
+        if (hasOrderTag) {
+          const eMsg = "Gmail 订单无法定位账户 [" + subject + "]（发件人：" + senderEmail + "）";
+          alerts.push(eMsg);
+          summary.errors.push(eMsg);
+          threadFailed = true;
+        }
+        continue;
+      }
+
+      const state = accountStateMap[resolvedAid];
+      if (!state) {
+        const eMsg = "Gmail 订单目标账户目录缺失：" + resolvedAid;
+        alerts.push(eMsg);
+        summary.errors.push(eMsg);
+        threadFailed = true;
+        continue;
+      }
+      if (!validated.account_id) {
+        validated.account_id = resolvedAid;
+      }
+      const res = _writeOrderJsonIfAbsent(
+        state.inboxFolder,
+        state.existingFiles,
+        validated,
+        "gmail:" + subject,
+        dryRun
+      );
+      if (res.written) {
+        summary.written.push(resolvedAid + "/" + res.filename);
+      } else {
+        summary.skipped.push(resolvedAid + "/" + res.filename + " (" + res.reason + ")");
+      }
+      threadHandled = true;
+      break;
+    }
+
+    if (!dryRun) {
+      if (threadHandled) {
+        thread.addLabel(processedLabel);
+      } else if (threadFailed) {
+        thread.addLabel(errorLabel);
+      }
+    }
+  }
+
+  // 盘前缺单巡检（仅北京时间工作日 08:xx 触发）
+  const missingAlerts = checkMissingDailyOrders(rootFolder, accountStateMap, dryRun);
+  if (missingAlerts.length > 0) {
+    summary.missingAlerts = missingAlerts;
+    for (let k = 0; k < missingAlerts.length; k++) {
+      alerts.push(missingAlerts[k]);
+    }
+  }
+
+  // 统一发送单封汇总告警邮件（正常且无缺单时完全静默）
+  if (alerts.length > 0 && !dryRun) {
+    const recipient = (CONFIG.ADMIN_ALERT_EMAIL && CONFIG.ADMIN_ALERT_EMAIL.trim())
+      ? CONFIG.ADMIN_ALERT_EMAIL.trim()
+      : Session.getEffectiveUser().getEmail();
+    if (recipient) {
+      const mailSubject = "[模拟盘订单桥接告警] " + summary.timestamp + "（" + alerts.length + " 条）";
+      const mailBody = alerts.join("\n") + "\n\n本次已写入：" + (summary.written.join(", ") || "无");
+      MailApp.sendEmail(recipient, mailSubject, mailBody);
+    }
+  }
+
+  return summary;
+}
+
+// Node.js 单元测试兼容导出（Google Apps Script V8 运行时下自动跳过）
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = {
+    CONFIG,
+    VALID_ACTIONS,
+    isValidIsoDate,
+    normalizeCode,
+    sanitizeDocText,
+    extractOrderJsonFromText,
+    validateOrderPayload,
+    parseAccountFromFilename,
+    parseAccountFromSubject,
+    extractEmailAddress,
+    resolveTargetAccountId,
+    extractLatestBriefDate,
+    hasExistingOrderForDate,
+  };
+}

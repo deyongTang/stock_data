@@ -36,7 +36,7 @@ description: 基于 C 线跨资产 ETF 权威数据底稿（etf_allocation_repor
 - `清仓止损`：未填触发价时开盘清仓；填了 `stop_loss_price` 时 5 个交易日内跌破即清仓。
 - `持有不动` / `观望不动`：不主动交易；若对已持仓 ETF 填写有效 `stop_loss_price`，盘中跌破将自动止损保护。
 
-## 输出结构（严格按以下三节顺序输出）
+## 输出结构（严格按以下四节顺序输出）
 
 ### 一、未来 1–4 周大类资产配置与调仓单（放最顶部，禁止寒暄）
 先给出一句话**宏观攻守总定调**（如：股/债/商品目标大类配比），再用下表列出每一只启用 ETF 的指令（动作严格限定为：`买入建仓` / `逢低加仓` / `持有不动` / `逢高减仓` / `清仓止损` / `观望不动`）：
@@ -48,14 +48,15 @@ description: 基于 C 线跨资产 ETF 权威数据底稿（etf_allocation_repor
 重点拆解：A 股大盘/红利/成长内部强弱、港美 QDII 趋势与折溢价风险、黄金与长债的避险对冲价值、当前组合相关性与最大潜在回撤情景。
 
 ### 三、标准周度 ETF 配置指令（JSON 块，供后台模拟盘客观核算）
-**严格在全文最末尾输出唯一一个 ```json 代码块**（纯 JSON，禁止注释，禁止 `NaN`/`Infinity`，每只 ETF 仅出现一次，不适用字段填 `null`）：
+**严格在全文末尾输出唯一一个 ```json 代码块**（纯 JSON，禁止注释，禁止 `NaN`/`Infinity`，每只 ETF 仅出现一次，不适用字段填 `null`）：
 
 ```json
 {
+  "account_id": "<必填：与 portfolio_latest.md 标题一致，如 deyong_etf_weekly>",
   "as_of": "YYYY-MM-DD（必须填最新 ETF 底稿的交易日）",
   "track": "C_etf_weekly",
   "model": "Gemini",
-  "prompt_version": "v1.0",
+  "prompt_version": "v1.1",
   "decisions": [
     {
       "code": "510300",
@@ -74,3 +75,11 @@ description: 基于 C 线跨资产 ETF 权威数据底稿（etf_allocation_repor
   ]
 }
 ```
+
+### 四、自动投递指令（零人工干预闭环，必做）
+完成上述三节输出后，**不要等用户复制粘贴**，请按当前工具权限立即完成以下任一投递动作（二选一，优先通道 1）：
+1. **通道 1（Google Drive 优先）**：将完整报告或文末纯 JSON 保存到 `stock_data_reports/paper_trading/accounts/<account_id>/orders_inbox/`，文件名 `order_YYYYMMDD.json`（`YYYYMMDD` 为 ETF 底稿交易日 `as_of`）。
+   - 若当前工具只能创建 Google Doc 而无法写纯文本 `.json`，请将 Google Doc 命名为 **`ORDER_<account_id>_YYYYMMDD`** 并保存在 `orders_inbox/` 或 `stock_data_reports/` 根目录，正文保留上述唯一一个 ```` ```json ```` 代码块；云端 Google Apps Script 会自动转成纯 `.json` 并归档原件。
+2. **通道 2（Gmail 兜底）**：若当前运行环境无 Drive 写入权限，请通过 Gmail 插件向账户本人邮箱发送一封邮件：
+   - 主题严格为：`[ORDER][<account_id>][YYYY-MM-DD]`
+   - 正文包含完整报告与上述唯一一个 ```` ```json ```` 代码块，云端桥接器会自动路由入箱并打标防重。

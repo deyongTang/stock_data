@@ -496,7 +496,18 @@ def parse_order_document(
             "out_of_pool": out_of_pool,
         })
 
+    raw_aid = data.get("account_id")
+    if raw_aid is not None:
+        if not isinstance(raw_aid, str):
+            raise ValueError("account_id 必须为字符串")
+        doc_aid = raw_aid.strip() or None
+        if doc_aid is not None and not _ACCOUNT_ID_RE.match(doc_aid):
+            raise ValueError(f"非法 account_id：{doc_aid!r}")
+    else:
+        doc_aid = None
+
     return {
+        "account_id": doc_aid,
         "as_of": as_of,
         "track": str(data.get("track") or "").strip() or None,
         "model": str(data.get("model") or "").strip() or None,
@@ -627,6 +638,20 @@ def _ingest_account_inbox(
                 stats["errors"] += 1
                 continue
 
+            doc_aid = parsed.get("account_id")
+            if doc_aid is not None and doc_aid != aid:
+                with conn:
+                    _record_inbox_error(
+                        conn,
+                        aid,
+                        fpath.name,
+                        file_sha,
+                        "account_id_mismatch",
+                        f"指令 JSON 声明的 account_id={doc_aid!r} 与目标账户目录 {aid!r} 不一致，已拒收防串户",
+                    )
+                stats["errors"] += 1
+                continue
+
             submitted_at = datetime.fromtimestamp(fpath.stat().st_mtime, tz=SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M:%S")
             bucket = candidates_by_asof.setdefault(parsed["as_of"], {})
             if file_sha not in bucket:
@@ -724,6 +749,35 @@ def _ingest_account_inbox(
             if existing["file_sha256"] == file_sha:
                 continue
             if existing["status"] == "pending":
+                touched_ev = conn.execute(
+                    """
+                    SELECT 1 FROM paper_order_event
+                    WHERE batch_id=? AND (status != 'pending' OR exec_date IS NOT NULL)
+                    LIMIT 1
+                    """,
+                    (existing["batch_id"],),
+                ).fetchone()
+                has_trade = conn.execute(
+                    """
+                    SELECT 1 FROM paper_trade t
+                    JOIN paper_order_event e ON t.event_id = e.event_id
+                    WHERE e.batch_id=?
+                    LIMIT 1
+                    """,
+                    (existing["batch_id"],),
+                ).fetchone()
+                if touched_ev is not None or has_trade is not None:
+                    with conn:
+                        _record_inbox_error(
+                            conn,
+                            aid,
+                            source_file,
+                            file_sha,
+                            "ignored_in_progress_batch",
+                            f"批次 {as_of} 已进入撮合/存在执行记录，拒绝覆写以防重复成交与盘后篡改",
+                        )
+                    stats["ignored_settled"] += 1
+                    continue
                 with conn:
                     conn.execute("DELETE FROM paper_order_event WHERE batch_id=?", (existing["batch_id"],))
                     conn.execute(
@@ -1505,8 +1559,44 @@ def _settle_account_day(
         cutoff_hhmm = str(risk_limits.get("order_cutoff_time") or "09:25")
         cutoff_str = f"{trade_date} {cutoff_hhmm}:00"
 
+        def _finalize_weekly_batch(
+            b_id: int,
+            *,
+            batch_msg: str,
+            hold_reason: str,
+            other_reason: str,
+        ) -> None:
+            nonlocal expired_batches
+            conn.execute(
+                "UPDATE paper_order_event SET status='no_action', exec_date=?, reason=? "
+                "WHERE batch_id=? AND status='pending' AND action='持有不动'",
+                (trade_date, hold_reason, b_id),
+            )
+            conn.execute(
+                "UPDATE paper_order_event SET status='expired', exec_date=?, reason=? "
+                "WHERE batch_id=? AND status='pending' AND action!='持有不动'",
+                (trade_date, other_reason, b_id),
+            )
+            has_exec = conn.execute(
+                "SELECT 1 FROM paper_order_event WHERE batch_id=? AND status IN ('filled', 'auto_stopped') LIMIT 1",
+                (b_id,),
+            ).fetchone()
+            if has_exec is not None:
+                conn.execute(
+                    "UPDATE paper_order_batch SET status='settled', settled_date=?, message=? WHERE batch_id=?",
+                    (trade_date, batch_msg, b_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE paper_order_batch SET status='expired', settled_date=?, message=? WHERE batch_id=?",
+                    (trade_date, batch_msg, b_id),
+                )
+                expired_batches += 1
+
         active_batch_ids: list[int] = []
         ev_track_map: dict[int, str] = {}
+        batch_age_map: dict[int, int] = {}
+        eligible_weekly: list[tuple[int, str, str, int]] = []
         for pb in pending_batches:
             b_id = pb["batch_id"]
             b_asof = pb["as_of"]
@@ -1518,22 +1608,19 @@ def _settle_account_day(
             if _is_weekly_track(track):
                 # 寻找 <= b_asof 的最近交易日索引
                 ref_idx = max((i for d, i in td_index.items() if d <= b_asof), default=-1)
-                if ref_idx >= 0 and (cur_idx - ref_idx) <= 5:
+                age = (cur_idx - ref_idx) if ref_idx >= 0 else -1
+                if ref_idx >= 0 and 1 <= age <= 5:
                     if enforce_cutoff and sub_at and sub_at > cutoff_str:
                         # 周频指令晚于当日盘前截单线：当日不撮合，顺延至下一交易日
                         continue
-                    active_batch_ids.append(b_id)
-                    ev_track_map[b_id] = track
+                    eligible_weekly.append((b_id, b_asof, track, age))
                 else:
-                    conn.execute(
-                        "UPDATE paper_order_batch SET status='expired', message=?, settled_date=? WHERE batch_id=?",
-                        (f"超过 5 个交易日窗口，于 {trade_date} 过期", trade_date, b_id),
+                    _finalize_weekly_batch(
+                        b_id,
+                        batch_msg=f"超过 5 个交易日窗口，于 {trade_date} 过期",
+                        hold_reason="每周持有止损观察窗口已结束，未触发止损",
+                        other_reason="超过每周指令有效窗口",
                     )
-                    conn.execute(
-                        "UPDATE paper_order_event SET status='expired', exec_date=?, reason=? WHERE batch_id=? AND status='pending'",
-                        (trade_date, "超过每周指令有效窗口", b_id),
-                    )
-                    expired_batches += 1
             else:
                 # A_daily：仅 as_of == prev_trade_date 生效
                 if prev_trade_date is not None and b_asof == prev_trade_date:
@@ -1561,6 +1648,20 @@ def _settle_account_day(
                         (trade_date, "错失次日生效窗口", b_id),
                     )
                     expired_batches += 1
+
+        if eligible_weekly:
+            # pending_batches 已按 as_of ASC 排序；同一交易日仅保留最新有效周批次，旧周批次立即替代落态
+            newest_id, newest_asof, newest_track, newest_age = eligible_weekly[-1]
+            for old_id, _old_asof, _old_track, _old_age in eligible_weekly[:-1]:
+                _finalize_weekly_batch(
+                    old_id,
+                    batch_msg=f"被新周批次 {newest_asof} 替代",
+                    hold_reason=f"被新周批次 {newest_asof} 替代，持有观察窗口自然结束",
+                    other_reason=f"被新周批次 {newest_asof} 替代而过期",
+                )
+            active_batch_ids.append(newest_id)
+            ev_track_map[newest_id] = newest_track
+            batch_age_map[newest_id] = newest_age
 
         pending_events: list[dict[str, Any]] = []
         if active_batch_ids:
@@ -1801,6 +1902,9 @@ def _settle_account_day(
                             f"持有期间跌破止损线 {sl_p:.2f}，自动止损保护成交",
                         )
                         continue
+                if _is_weekly_track(ev_track_map.get(ev["batch_id"]) or account["track"]) and batch_age_map.get(ev["batch_id"], 5) < 5:
+                    _mark_event(ev["event_id"], "pending", f"{trade_date} 持有观察中，止损保护 {sl_p:.2f} 持续生效", code)
+                    continue
             _mark_event(ev["event_id"], "no_action", "按指令保持不动", code)
 
         # 4. 阶段二：再执行全部买入（受暂停/只卖不买/仅持仓保护/涨停/停牌/手数/单股上限/可用现金约束，绝不透支）
@@ -1986,9 +2090,9 @@ def _settle_account_day(
             )
             trades_done += 1
 
-        # 标记当日已执行批次为 settled（B_weekly 若仍有 pending 续挂事件则保留待续撮合）
+        # 标记当日已执行批次为 settled（周频轨道 B_weekly / C_etf_weekly 若仍有 pending 续挂事件则保留待续撮合）
         for b_id in active_batch_ids:
-            if ev_track_map.get(b_id) == "B_weekly":
+            if _is_weekly_track(ev_track_map.get(b_id)):
                 rem = conn.execute(
                     "SELECT COUNT(*) FROM paper_order_event WHERE batch_id=? AND status='pending'",
                     (b_id,),
@@ -2369,6 +2473,10 @@ def submit_order_file(
         suffix=order_file.suffix,
         watch_pool_codes=cfg["pool_codes"],
     )
+    if parsed.get("account_id") and parsed["account_id"] != account_id:
+        raise PaperError(
+            f"指令文件声明的 account_id={parsed['account_id']!r} 与目标账户 {account_id!r} 不一致"
+        )
     sha = hashlib.sha256(raw_bytes).hexdigest()
     date_tag = parsed["as_of"].replace("-", "")
     ext = order_file.suffix.lower() if order_file.suffix.lower() in _VALID_EXTS else ".json"

@@ -64,6 +64,7 @@ def _build_template_json(
     track: str,
     *,
     account_codes: list[str] | None = None,
+    account_id: str | None = None,
 ) -> str:
     codes = list(account_codes) if account_codes else list(cfg["pool_codes"])
     decisions = []
@@ -82,12 +83,13 @@ def _build_template_json(
             "confidence": "medium",
             "thesis": "请替换为大模型生成的具体判断（不超过40字）",
         })
-    obj = {
-        "as_of": target_date,
-        "track": track,
-        "model": "请填写模型名称",
-        "decisions": decisions,
-    }
+    obj: dict[str, Any] = {}
+    if account_id:
+        obj["account_id"] = account_id
+    obj["as_of"] = target_date
+    obj["track"] = track
+    obj["model"] = "请填写模型名称"
+    obj["decisions"] = decisions
     return json.dumps(obj, ensure_ascii=False, indent=2) + "\n"
 
 
@@ -616,7 +618,9 @@ def export_paper_reports(
         ordered_tpl_codes = list(dict.fromkeys([*tpl_codes, *held_codes])) or list(acct_base)
 
         tpl_name = "TEMPLATE_ORDER.json"
-        tpl_text = _build_template_json(cfg, acct_mkt, target_date, acc["track"], account_codes=ordered_tpl_codes)
+        tpl_text = _build_template_json(
+            cfg, acct_mkt, target_date, acc["track"], account_codes=ordered_tpl_codes, account_id=aid
+        )
         tpl_path = inbox_dir / tpl_name
         if not tpl_path.is_file() or tpl_path.read_text(encoding="utf-8") != tpl_text:
             _atomic_write_bytes(tpl_path, tpl_text.encode("utf-8"))

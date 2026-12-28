@@ -29,12 +29,12 @@
 1. **Sheet 1 `配置与自选`（唯一可编辑区，仅修改浅黄色单元格）**：
    - `B2`：初始本金（期初未成交前可调；产生首笔成交后系统自动锁定，防中途篡改基准）；
    - `B3`：单股/单标仓位上限（个股允许 `10%–50%`，默认 `40%`；ETF 默认 `50%`）；
-   - `A7:E36`：自选股清单，状态列带下拉菜单（`启用` / `暂停` / `只卖不买`）。每位参与者最多额外启用 5 只，全系统动态池上限 15 只；
+   - `A7:E36`：自选股清单，状态列带下拉菜单（`启用` / `暂停` / `只卖不买`）。每位参与者最多额外启用 5 只，全系统动态池上限 20 只；
    - `G7:I36`：可选期初持仓录入（代码、股数、成本价）。
 2. **Sheet 2 `我的钱包`（纯实时公式，严禁手改）**：
    - 总资产、可用现金、持仓股数（自动计入 `BUY + BONUS - SELL`）、市值、浮盈、已实现盈亏（自动计入 `DIVIDEND`）、成交笔数（`BUY + SELL`）、累计税费全部实时联动 Sheet 3 与 Sheet 5。
 3. **Sheet 3 `交易流水`**：每晚 19:00 客观写入的不可篡改逐笔记录（含 `BUY`、`SELL`、`DIVIDEND`、`BONUS`）。
-4. **Sheet 4 `净值曲线`**：每日净值、收益率、最大回撤与同期基准对照。
+4. **Sheet 4 `净值曲线`**：每日账户净值、收益率、最大回撤与同期基准对照。
 5. **Sheet 5 `最新行情`**：每晚同步的最新收盘价（个股保留 2 位小数，ETF 保留 3 位小数，互不混入）。
 
 > **权限与格式铁律**：
@@ -47,11 +47,12 @@
 
 云盘 `stock_data_reports/prompts/` 自动同步全部最新提示词，直接复用：
 
-- **A 线 / B 线个股（Gemini Skill）**：上传 [prompts/SKILL.md](../../prompts/SKILL.md)（内含 `name: a-share-paper-trader` 与 `prompt_version: v1.0`，已强制要求禁读 `archive/` 目录）；
-- **C 线跨资产 ETF（Gemini Skill）**：上传 [prompts/SKILL_ETF.md](../../prompts/SKILL_ETF.md)（内含 `name: etf-asset-allocator` 与 `prompt_version: v1.0`，内置 QDII 折溢价红线：溢价 `> 5%` 严禁新开仓）；
-- **ChatGPT / 通用定时任务**：使用 [prompts/PROMPT_模拟盘通用提示词.md](../../prompts/PROMPT_模拟盘通用提示词.md) 或 [prompts/etf_allocation_prompt.md](../../prompts/etf_allocation_prompt.md)。
+- **A 线 / B 线个股（Gemini Skill）**：上传 [prompts/SKILL.md](../../prompts/SKILL.md)（内含 `name: a-share-paper-trader` 与 `prompt_version: v1.1`，已强制要求禁读 `archive/` 目录、声明 `account_id` 并执行自动投递）；
+- **C 线跨资产 ETF（Gemini Skill）**：上传 [prompts/SKILL_ETF.md](../../prompts/SKILL_ETF.md)（内含 `name: etf-asset-allocator` 与 `prompt_version: v1.1`，内置 QDII 折溢价红线：溢价 `≥ 5%` 严禁新开仓）；
+- **ChatGPT / 通用定时任务**：使用 [prompts/PROMPT_模拟盘通用提示词.md](../../prompts/PROMPT_模拟盘通用提示词.md) 或 [prompts/etf_allocation_prompt.md](../../prompts/etf_allocation_prompt.md)；
+- **零 API Token 云端自动入箱桥接**：见 [zero-api-auto-trading-setup.md](zero-api-auto-trading-setup.md) 与 [bridge_orders_to_inbox.gs](../../deploy/gas/bridge_orders_to_inbox.gs)（自动将 Google Doc / Gmail 订单转为纯文本 `order_YYYYMMDD.json` 落盘，彻底消灭 `unsupported_gdoc`）。
 
-> **提示词版本治理**：每次因为复盘发现系统性问题而调整 Skill 纪律时，同步递增 `prompt_version`（例如 `v1.0` → `v1.1`），并保持至少 4–8 周、20 笔以上样本后再对比 `(model, prompt_version)` 切片胜率与盈亏，避免过拟合噪声。
+> **提示词版本治理**：每次因为复盘发现系统性问题而调整 Skill 纪律时，同步递增 `prompt_version`（例如 `v1.1` → `v1.2`），并保持至少 4–8 周、20 笔以上样本后再对比 `(model, prompt_version)` 切片胜率与盈亏，避免过拟合噪声。
 
 ---
 
