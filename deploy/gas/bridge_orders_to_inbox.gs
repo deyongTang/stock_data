@@ -30,14 +30,24 @@ const CONFIG = {
     xukai_daily: { track: "A_daily", dailyRequired: true },
   },
   SENDER_TO_ACCOUNT: {
-    // 示例："partner@example.com": "liuhongjing_daily",
+    "lhj7418039@gmail.com": "liuhongjing_daily",
+    "albertwilling111@gmail.com": "xukai_daily",
   },
+  ADMIN_EMAILS: ["tangdeyong.com@gmail.com"],
+  ALLOWED_SENDERS: {
+    "tangdeyong.com@gmail.com": ["*"],
+    "lhj7418039@gmail.com": ["liuhongjing_daily"],
+    "albertwilling111@gmail.com": ["xukai_daily"],
+  },
+  ALLOWED_REVIEW_SENDERS: ["tangdeyong.com@gmail.com"],
   GMAIL_SEARCH_QUERY: '(subject:"[ORDER]" OR ("decisions" AND "as_of")) -label:stock_orders_processed newer_than:7d',
   PROCESSED_GMAIL_LABEL: "stock_orders_processed",
   ERROR_GMAIL_LABEL: "stock_orders_error",
   TIMEZONE: "Asia/Shanghai",
   ADMIN_ALERT_EMAIL: "",
   MISSING_ALERT_HOUR_SHANGHAI: 8,
+  PRE_MARKET_WINDOW_START: "08:30",
+  PRE_MARKET_WINDOW_END: "09:20",
   REVIEWS_SUBPATH: ["paper_trading", "reviews"],
   REVIEW_GMAIL_SEARCH_QUERY: 'subject:"[REVIEW]" -label:stock_reviews_processed newer_than:14d',
   PROCESSED_REVIEW_GMAIL_LABEL: "stock_reviews_processed",
@@ -175,9 +185,9 @@ function extractOrderJsonFromText(text) {
 }
 
 /**
- * 校验订单 JSON 结构与核心字段，返回规范化浅拷贝对象。
+ * 校验订单 JSON 结构与核心字段（含价格区间/仓位/赛道一致性），返回规范化浅拷贝对象。
  */
-function validateOrderPayload(parsed, knownAccounts) {
+function validateOrderPayload(parsed, knownAccounts, expectedTrack) {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("挂单 JSON 根节点必须为对象");
   }
@@ -207,6 +217,27 @@ function validateOrderPayload(parsed, knownAccounts) {
     }
   }
 
+  if (parsed.track !== undefined && parsed.track !== null && String(parsed.track).trim() !== "") {
+    const docTrack = String(parsed.track).trim();
+    const targetTrack = expectedTrack || (
+      normalizedAccountId && knownAccounts && knownAccounts[normalizedAccountId]
+        ? knownAccounts[normalizedAccountId].track
+        : null
+    );
+    if (targetTrack && docTrack !== targetTrack) {
+      throw new Error("track 不一致：JSON 声明为 " + docTrack + "，但账户要求为 " + targetTrack);
+    }
+  }
+
+  function _checkFinitePosPrice(val, fieldName) {
+    if (val === undefined || val === null || val === "") return null;
+    const num = Number(val);
+    if (!Number.isFinite(num) || num <= 0) {
+      throw new Error(fieldName + " 必须为有限正数：" + String(val));
+    }
+    return num;
+  }
+
   const seenCodes = new Set();
   const normalizedDecisions = parsed.decisions.map(function (item, idx) {
     if (!item || typeof item !== "object" || Array.isArray(item)) {
@@ -221,11 +252,23 @@ function validateOrderPayload(parsed, knownAccounts) {
     if (VALID_ACTIONS.indexOf(action) === -1) {
       throw new Error("decisions[" + idx + "] (" + code + ") 非法 action：" + String(item.action));
     }
-    const outItem = Object.assign({}, item, {
+    const tLow = _checkFinitePosPrice(item.trigger_price_low, "decisions[" + idx + "].trigger_price_low");
+    const tHigh = _checkFinitePosPrice(item.trigger_price_high, "decisions[" + idx + "].trigger_price_high");
+    if (tLow !== null && tHigh !== null && tLow > tHigh) {
+      throw new Error("decisions[" + idx + "] (" + code + ") trigger_price_low > trigger_price_high");
+    }
+    _checkFinitePosPrice(item.take_profit_price, "decisions[" + idx + "].take_profit_price");
+    _checkFinitePosPrice(item.stop_loss_price, "decisions[" + idx + "].stop_loss_price");
+    if (item.target_weight_pct !== undefined && item.target_weight_pct !== null && item.target_weight_pct !== "") {
+      const tw = Number(item.target_weight_pct);
+      if (!Number.isFinite(tw) || tw < 0 || tw > 100) {
+        throw new Error("decisions[" + idx + "] (" + code + ") target_weight_pct 必须在 [0, 100] 区间内");
+      }
+    }
+    return Object.assign({}, item, {
       code: code,
       action: action,
     });
-    return outItem;
   });
 
   const result = Object.assign({}, parsed, {
@@ -272,52 +315,97 @@ function extractEmailAddress(fromHeader) {
 }
 
 /**
- * 按优先级解析目标账户 ID，并强制拦截 JSON account_id 与目录账户不一致的串户风险。
- * 优先级：parsed.account_id -> folderAccountId -> filenameAccountId -> subjectAccountId -> SENDER_TO_ACCOUNT[email]
+ * 返回指定发件人邮箱获准操作的账户列表（支持管理员 "*" 通配）。
+ */
+function getAllowedAccountsForSender(senderEmail, config) {
+  const cfg = config || CONFIG;
+  const accounts = cfg.ACCOUNTS || {};
+  const allIds = Object.keys(accounts);
+  if (!senderEmail) return [];
+  const emailKey = String(senderEmail).trim().toLowerCase();
+  const admins = (cfg.ADMIN_EMAILS || []).map(function (e) {
+    return String(e || "").trim().toLowerCase();
+  });
+  if (admins.indexOf(emailKey) !== -1) {
+    return allIds;
+  }
+  const allowMap = cfg.ALLOWED_SENDERS || {};
+  if (!Object.prototype.hasOwnProperty.call(allowMap, emailKey)) {
+    return [];
+  }
+  const entry = allowMap[emailKey];
+  if (!Array.isArray(entry)) return [];
+  if (entry.indexOf("*") !== -1) return allIds;
+  return entry.filter(function (aid) {
+    return Object.prototype.hasOwnProperty.call(accounts, aid);
+  });
+}
+
+/**
+ * 严格授权与冲突校验后解析目标账户 ID：
+ *   1. 若存在 senderEmail，必须命中 ALLOWED_SENDERS / ADMIN_EMAILS 白名单；
+ *   2. 所有显式账户声明（JSON / 目录 / 文件名 / 邮件标题）必须完全一致，任何冲突直接抛错；
+ *   3. 目标账户必须存在于 ACCOUNTS 且属于发件人授权范围。
  */
 function resolveTargetAccountId(parsed, context, config) {
   const ctx = context || {};
   const cfg = config || CONFIG;
   const accounts = cfg.ACCOUNTS || {};
   const senderMap = cfg.SENDER_TO_ACCOUNT || {};
+  const hasSender = Boolean(ctx.senderEmail && String(ctx.senderEmail).trim());
+  const emailKey = hasSender ? String(ctx.senderEmail).trim().toLowerCase() : "";
 
+  let allowed = null;
+  if (hasSender) {
+    allowed = getAllowedAccountsForSender(emailKey, cfg);
+    if (allowed.length === 0) {
+      throw new Error("未授权发件人：" + emailKey);
+    }
+  }
+
+  const explicitEntries = [];
   const jsonAid =
     parsed && typeof parsed.account_id === "string" && parsed.account_id.trim()
       ? parsed.account_id.trim()
       : null;
+  if (jsonAid) explicitEntries.push("json=" + jsonAid);
   const folderAid =
     typeof ctx.folderAccountId === "string" && ctx.folderAccountId.trim()
       ? ctx.folderAccountId.trim()
       : null;
+  if (folderAid) explicitEntries.push("folder=" + folderAid);
+  const fileAid =
+    typeof ctx.filenameAccountId === "string" && ctx.filenameAccountId.trim()
+      ? ctx.filenameAccountId.trim()
+      : null;
+  if (fileAid) explicitEntries.push("file=" + fileAid);
+  const subjAid =
+    typeof ctx.subjectAccountId === "string" && ctx.subjectAccountId.trim()
+      ? ctx.subjectAccountId.trim()
+      : null;
+  if (subjAid) explicitEntries.push("subject=" + subjAid);
 
-  if (jsonAid && folderAid && jsonAid !== folderAid) {
-    throw new Error(
-      "account_id 不一致：JSON 声明为 " + jsonAid + "，但位于账户目录 " + folderAid
-    );
+  const uniqueExplicit = new Set([jsonAid, folderAid, fileAid, subjAid].filter(Boolean));
+  if (uniqueExplicit.size > 1) {
+    throw new Error("多处账户声明冲突（" + explicitEntries.join(", ") + "），已隔离拒收");
   }
 
-  let senderAid = null;
-  if (ctx.senderEmail) {
-    const emailKey = String(ctx.senderEmail).trim().toLowerCase();
+  let resolved = uniqueExplicit.size === 1 ? Array.from(uniqueExplicit)[0] : null;
+  if (!resolved && hasSender) {
     if (Object.prototype.hasOwnProperty.call(senderMap, emailKey)) {
-      senderAid = senderMap[emailKey];
+      resolved = senderMap[emailKey];
+    } else if (allowed && allowed.length === 1) {
+      resolved = allowed[0];
     }
   }
-
-  const candidates = [
-    jsonAid,
-    folderAid,
-    ctx.filenameAccountId || null,
-    ctx.subjectAccountId || null,
-    senderAid,
-  ];
-  for (let i = 0; i < candidates.length; i++) {
-    const aid = candidates[i];
-    if (aid && Object.prototype.hasOwnProperty.call(accounts, aid)) {
-      return aid;
-    }
+  if (!resolved) return null;
+  if (!Object.prototype.hasOwnProperty.call(accounts, resolved)) {
+    throw new Error("未知目标账户：" + resolved);
   }
-  return null;
+  if (allowed !== null && allowed.indexOf(resolved) === -1) {
+    throw new Error("发件人 " + emailKey + " 无权操作账户 " + resolved);
+  }
+  return resolved;
 }
 
 /**
@@ -331,36 +419,91 @@ function extractLatestBriefDate(mdText) {
 }
 
 /**
- * 判断 orders_inbox/ 已有纯文本文件列表中是否已存在目标 as_of 的指令（防覆盖、保 mtime）。
+ * 仅当 orders_inbox/ 中已存在语义校验通过且与目标账户/赛道/日期一致的纯文本订单时返回 true。
+ * 损坏或格式非法的占位文件绝不阻止后续有效订单入箱。
  */
-function hasExistingOrderForDate(existingFiles, targetAsOf) {
+function hasExistingOrderForDate(existingFiles, targetAsOf, accountId, config) {
   if (!Array.isArray(existingFiles) || !isValidIsoDate(targetAsOf)) return false;
-  const dateTag = targetAsOf.trim().replace(/-/g, "");
+  const cfg = config || CONFIG;
+  const accounts = cfg.ACCOUNTS || {};
+  const expectedTrack = accountId && accounts[accountId] ? accounts[accountId].track : null;
+  const target = targetAsOf.trim();
+
   for (let i = 0; i < existingFiles.length; i++) {
     const entry = existingFiles[i];
     if (!entry || typeof entry.name !== "string") continue;
     const upper = entry.name.toUpperCase();
-    if (upper.startsWith("TEMPLATE_") || upper.startsWith("README") || upper.startsWith("EXAMPLE")) {
+    if (upper.startsWith("TEMPLATE_") || upper.startsWith("README") || upper.startsWith("EXAMPLE") || upper.startsWith("RECEIPTS_") || upper.startsWith("CLOUD_RECEIPT")) {
       continue;
     }
     if (entry.name.startsWith(".") || !_VALID_PLAIN_EXT_RE.test(entry.name)) {
       continue;
     }
-    if (entry.name.indexOf(dateTag) !== -1) {
-      return true;
+    if (typeof entry.content !== "string" || !entry.content.trim()) {
+      continue;
     }
-    if (typeof entry.content === "string" && entry.content.trim()) {
-      try {
-        const parsed = extractOrderJsonFromText(entry.content);
-        if (parsed && parsed.as_of === targetAsOf.trim()) {
-          return true;
-        }
-      } catch (_err) {
-        // 忽略无关坏文件，交由本地引擎统一隔离
-      }
+    try {
+      const extracted = extractOrderJsonFromText(entry.content);
+      const validated = validateOrderPayload(extracted, accounts, expectedTrack);
+      if (validated.as_of !== target) continue;
+      if (accountId && validated.account_id && validated.account_id !== accountId) continue;
+      return true;
+    } catch (_err) {
+      // 损坏/非法占位文件不视为有效已到账订单
     }
   }
   return false;
+}
+
+/**
+ * 判断当前北京时间是否处于盘前巡检窗口（默认 08:30–09:20，容忍 nearMinute 漂移）。
+ */
+function isPreMarketCheckWindow(hour, minute, config) {
+  const cfg = config || CONFIG;
+  const startParts = String(cfg.PRE_MARKET_WINDOW_START || "08:30").split(":");
+  const endParts = String(cfg.PRE_MARKET_WINDOW_END || "09:20").split(":");
+  const startMin = Number(startParts[0]) * 60 + Number(startParts[1] || 0);
+  const endMin = Number(endParts[0]) * 60 + Number(endParts[1] || 0);
+  const curMin = Number(hour) * 60 + Number(minute);
+  return curMin >= startMin && curMin <= endMin;
+}
+
+/**
+ * 单调日期比较：仅当候选日期 >= 当前最新日期时才允许更新 latest 指针。
+ */
+function isLaterOrEqualDate(candidateIso, currentIso) {
+  if (!isValidIsoDate(candidateIso)) return false;
+  if (!currentIso || !isValidIsoDate(currentIso)) return true;
+  return candidateIso.trim() >= currentIso.trim();
+}
+
+/**
+ * 幂等更新 cloud_receipts.json 对象（按 as_of 索引；摘要相同保留首次收单记录）。
+ */
+function upsertCloudReceipt(existingObj, accountId, receipt) {
+  const base = (existingObj && typeof existingObj === "object" && !Array.isArray(existingObj))
+    ? Object.assign({}, existingObj)
+    : {};
+  const receipts = (base.receipts && typeof base.receipts === "object" && !Array.isArray(base.receipts))
+    ? Object.assign({}, base.receipts)
+    : {};
+  if (!receipt || !isValidIsoDate(receipt.as_of)) {
+    return { changed: false, data: Object.assign(base, { schema_version: 1, account_id: accountId, receipts: receipts }) };
+  }
+  const key = receipt.as_of.trim();
+  const prev = receipts[key];
+  if (prev && prev.file_sha256 && receipt.file_sha256 && prev.file_sha256 === receipt.file_sha256) {
+    return { changed: false, data: Object.assign(base, { schema_version: 1, account_id: accountId, receipts: receipts }) };
+  }
+  receipts[key] = Object.assign({}, receipt, { as_of: key, account_id: accountId });
+  return {
+    changed: true,
+    data: {
+      schema_version: 1,
+      account_id: accountId,
+      receipts: receipts,
+    },
+  };
 }
 
 /**
@@ -416,14 +559,24 @@ function extractLessonsFromReview(mdText) {
 }
 
 /**
- * 检测复盘报告或邮件标题是否包含月度版本升级提案标记。
+ * 检测复盘报告或邮件标题是否包含正向月度版本升级提案标记（排除“不建议升级版本”等否定句）。
  */
 function hasUpgradeProposal(mdText, subject) {
   if (typeof subject === "string" && /\[UPGRADE_PROPOSAL\]/i.test(subject)) {
     return true;
   }
   if (typeof mdText === "string") {
-    if (/【月度提案[：:]\s*建议升级】/.test(mdText) || /建议升级版本/.test(mdText)) {
+    if (/【月度提案[：:]\s*建议升级】/.test(mdText)) {
+      return true;
+    }
+    const clean = sanitizeDocText(mdText);
+    const re = /建议升级版本/g;
+    let m;
+    while ((m = re.exec(clean)) !== null) {
+      const prefix = clean.slice(Math.max(0, m.index - 4), m.index);
+      if (/(不|暂不|勿|非|未|无需|严禁)$/.test(prefix)) {
+        continue;
+      }
       return true;
     }
   }
@@ -479,7 +632,8 @@ function dryRunPreview() {
 }
 
 /**
- * 清理旧的 runOrderBridge 触发器并安装北京时间 20:00 / 21:30 / 08:50 三个每日触发器。
+ * 清理旧的 runOrderBridge 触发器并安装北京时间 21:15 / 22:00 / 08:50 三个每日触发器
+ * （避开 19:00 Mac 同步与 21:00 Gemini 晚间定时任务预热窗口）。
  */
 function setupDailyTriggers() {
   const existing = ScriptApp.getProjectTriggers();
@@ -491,8 +645,8 @@ function setupDailyTriggers() {
     }
   }
   const schedules = [
-    { hour: 20, minute: 0 },
-    { hour: 21, minute: 30 },
+    { hour: 21, minute: 15 },
+    { hour: 22, minute: 0 },
     { hour: 8, minute: 50 },
   ];
   for (let j = 0; j < schedules.length; j++) {
@@ -510,7 +664,7 @@ function setupDailyTriggers() {
       removed +
       " 个，新增 " +
       schedules.length +
-      " 个（Asia/Shanghai 20:00 / 21:30 / 08:50）"
+      " 个（Asia/Shanghai 21:15 / 22:00 / 08:50）"
   );
 }
 
@@ -550,6 +704,79 @@ function _getOrCreateLabel(name) {
   return label;
 }
 
+function _computeSha256Hex(text) {
+  const bytes = Utilities.computeDigest(
+    Utilities.DigestAlgorithm.SHA_256,
+    String(text || ""),
+    Utilities.Charset.UTF_8
+  );
+  const out = [];
+  for (let i = 0; i < bytes.length; i++) {
+    const v = bytes[i] < 0 ? bytes[i] + 256 : bytes[i];
+    out.push((v < 16 ? "0" : "") + v.toString(16));
+  }
+  return out.join("");
+}
+
+function _getProcessedMsgIds(propKey) {
+  const map = {};
+  try {
+    const raw = PropertiesService.getScriptProperties().getProperty(propKey);
+    if (!raw) return map;
+    const arr = JSON.parse(raw);
+    if (Array.isArray(arr)) {
+      for (let i = 0; i < arr.length; i++) {
+        map[String(arr[i])] = true;
+      }
+    }
+  } catch (_err) {
+    // 忽略损坏的历史属性，避免阻塞主流程
+  }
+  return map;
+}
+
+function _saveProcessedMsgIds(propKey, idMap, dryRun) {
+  if (dryRun) return;
+  try {
+    const keys = Object.keys(idMap);
+    const trimmed = keys.length > 200 ? keys.slice(keys.length - 200) : keys;
+    PropertiesService.getScriptProperties().setProperty(propKey, JSON.stringify(trimmed));
+  } catch (_err) {
+    Logger.log("警告：保存已处理消息 ID 失败 (" + propKey + ")");
+  }
+}
+
+function _readJsonFile(folder, filename) {
+  const it = folder.getFilesByName(filename);
+  while (it.hasNext()) {
+    const f = it.next();
+    if (f.getMimeType() === MimeType.GOOGLE_DOCS || f.getMimeType() === MimeType.GOOGLE_SHEETS) {
+      continue;
+    }
+    try {
+      const parsed = JSON.parse(f.getBlob().getDataAsString("UTF-8"));
+      return parsed && typeof parsed === "object" ? parsed : null;
+    } catch (_err) {
+      return null;
+    }
+  }
+  return null;
+}
+
+function _recordCloudReceipt(accountFolder, aid, receipt, dryRun) {
+  if (!accountFolder) return false;
+  const existing = _readJsonFile(accountFolder, "cloud_receipts.json");
+  const updated = upsertCloudReceipt(existing, aid, receipt);
+  if (!updated.changed) return false;
+  _upsertTextFile(
+    accountFolder,
+    "cloud_receipts.json",
+    JSON.stringify(updated.data, null, 2) + "\n",
+    dryRun
+  );
+  return true;
+}
+
 function _listExistingPlainFiles(inboxFolder) {
   const files = [];
   const it = inboxFolder.getFiles();
@@ -561,31 +788,53 @@ function _listExistingPlainFiles(inboxFolder) {
     const name = f.getName();
     if (name.startsWith(".") || !_VALID_PLAIN_EXT_RE.test(name)) continue;
     const upper = name.toUpperCase();
-    if (upper.startsWith("TEMPLATE_") || upper.startsWith("README") || upper.startsWith("EXAMPLE")) {
+    if (
+      upper.startsWith("TEMPLATE_") ||
+      upper.startsWith("README") ||
+      upper.startsWith("EXAMPLE") ||
+      upper.startsWith("RECEIPTS_") ||
+      upper.startsWith("CLOUD_RECEIPT")
+    ) {
       continue;
     }
     let content = "";
+    let mtimeIso = "";
     try {
       content = f.getBlob().getDataAsString("UTF-8");
+      mtimeIso = Utilities.formatDate(f.getLastUpdated(), CONFIG.TIMEZONE, "yyyy-MM-dd HH:mm:ss");
     } catch (_err) {
       content = "";
     }
-    files.push({ name: name, content: content });
+    files.push({ name: name, content: content, mtimeShanghai: mtimeIso });
   }
   return files;
 }
 
-function _writeOrderJsonIfAbsent(inboxFolder, existingFiles, payload, sourceDesc, dryRun) {
+function _writeOrderJsonIfAbsent(accountFolder, inboxFolder, existingFiles, aid, payload, sourceDesc, dryRun) {
   const targetAsOf = payload.as_of;
-  if (hasExistingOrderForDate(existingFiles, targetAsOf)) {
-    return { written: false, reason: "already_exists", filename: "order_" + targetAsOf.replace(/-/g, "") + ".json" };
-  }
   const filename = "order_" + targetAsOf.replace(/-/g, "") + ".json";
+  if (hasExistingOrderForDate(existingFiles, targetAsOf, aid, CONFIG)) {
+    return { written: false, reason: "already_exists", filename: filename };
+  }
   const body = JSON.stringify(payload, null, 2) + "\n";
+  const sha = _computeSha256Hex(body);
+  const receivedAt = Utilities.formatDate(new Date(), CONFIG.TIMEZONE, "yyyy-MM-dd HH:mm:ss");
   if (!dryRun) {
     inboxFolder.createFile(filename, body, MimeType.PLAIN_TEXT);
   }
-  existingFiles.push({ name: filename, content: body });
+  _recordCloudReceipt(
+    accountFolder,
+    aid,
+    {
+      as_of: targetAsOf,
+      filename: filename,
+      file_sha256: sha,
+      received_at: receivedAt,
+      source: sourceDesc,
+    },
+    dryRun
+  );
+  existingFiles.push({ name: filename, content: body, mtimeShanghai: receivedAt });
   Logger.log(
     (dryRun ? "[DRY-RUN] 将写入 " : "[已写入] ") +
       filename +
@@ -600,10 +849,12 @@ function _getShanghaiClock() {
   const now = new Date();
   const dateStr = Utilities.formatDate(now, CONFIG.TIMEZONE, "yyyy-MM-dd");
   const hourStr = Utilities.formatDate(now, CONFIG.TIMEZONE, "HH");
+  const minStr = Utilities.formatDate(now, CONFIG.TIMEZONE, "mm");
   const dowStr = Utilities.formatDate(now, CONFIG.TIMEZONE, "u"); // 1=Mon .. 7=Sun
   return {
     dateStr: dateStr,
     hour: Number(hourStr),
+    minute: Number(minStr),
     isoDayOfWeek: Number(dowStr),
   };
 }
@@ -615,7 +866,9 @@ function _processGdocFile(file, context, accountFolder, inboxFolder, existingFil
   try {
     const rawText = DocumentApp.openById(file.getId()).getBody().getText();
     const extracted = extractOrderJsonFromText(rawText);
-    const validated = validateOrderPayload(extracted, CONFIG.ACCOUNTS);
+    const hintAid = context.folderAccountId || context.filenameAccountId || extracted.account_id || null;
+    const expectedTrack = hintAid && CONFIG.ACCOUNTS[hintAid] ? CONFIG.ACCOUNTS[hintAid].track : null;
+    const validated = validateOrderPayload(extracted, CONFIG.ACCOUNTS, expectedTrack);
     const resolvedAid = resolveTargetAccountId(validated, context, CONFIG);
     if (!resolvedAid) {
       throw new Error("无法解析目标账户 ID：" + name);
@@ -623,11 +876,21 @@ function _processGdocFile(file, context, accountFolder, inboxFolder, existingFil
     if (!validated.account_id) {
       validated.account_id = resolvedAid;
     }
+    if (validated.track && CONFIG.ACCOUNTS[resolvedAid] && validated.track !== CONFIG.ACCOUNTS[resolvedAid].track) {
+      throw new Error(
+        "track 与账户 " + resolvedAid + " 赛道不一致：" + validated.track + " != " + CONFIG.ACCOUNTS[resolvedAid].track
+      );
+    }
+    if (!validated.track && CONFIG.ACCOUNTS[resolvedAid]) {
+      validated.track = CONFIG.ACCOUNTS[resolvedAid].track;
+    }
     const targetFolder = accountFolder;
     const targetInbox = inboxFolder;
     const res = _writeOrderJsonIfAbsent(
+      targetFolder,
       targetInbox,
       existingFiles,
+      resolvedAid,
       validated,
       "gdoc:" + name,
       dryRun
@@ -656,8 +919,18 @@ function _processGdocFile(file, context, accountFolder, inboxFolder, existingFil
 function checkMissingDailyOrders(rootFolder, accountStateMap, dryRun) {
   const clock = _getShanghaiClock();
   const isWeekday = clock.isoDayOfWeek >= 1 && clock.isoDayOfWeek <= 5;
-  if (!isWeekday || clock.hour !== CONFIG.MISSING_ALERT_HOUR_SHANGHAI) {
+  if (!isWeekday || !isPreMarketCheckWindow(clock.hour, clock.minute, CONFIG)) {
     return [];
+  }
+  const dedupKey = "premarket_alert_date";
+  if (!dryRun) {
+    try {
+      if (PropertiesService.getScriptProperties().getProperty(dedupKey) === clock.dateStr) {
+        return [];
+      }
+    } catch (_err) {
+      // 读取失败则继续巡检
+    }
   }
   const it = rootFolder.getFilesByName("stock_analysis_report_latest.md");
   if (!it.hasNext()) {
@@ -666,11 +939,18 @@ function checkMissingDailyOrders(rootFolder, accountStateMap, dryRun) {
   const briefFile = it.next();
   const ageDays = (Date.now() - briefFile.getLastUpdated().getTime()) / (24 * 3600 * 1000);
   if (ageDays > 4) {
-    return [];
+    return [
+      "盘前巡检告警：stock_analysis_report_latest.md 已超过 " +
+        ageDays.toFixed(1) +
+        " 天未更新，请检查本机日线数据同步链路是否停摆！",
+    ];
   }
   const briefText = briefFile.getBlob().getDataAsString("UTF-8");
   const latestBriefDate = extractLatestBriefDate(briefText);
-  if (!latestBriefDate || latestBriefDate >= clock.dateStr) {
+  if (!latestBriefDate) {
+    return ["盘前巡检告警：无法从 stock_analysis_report_latest.md 解析数据交易日，请检查底稿格式"];
+  }
+  if (latestBriefDate >= clock.dateStr) {
     return [];
   }
   const missing = [];
@@ -683,16 +963,23 @@ function checkMissingDailyOrders(rootFolder, accountStateMap, dryRun) {
       missing.push("盘前缺单提醒：未找到账户目录 " + aid);
       continue;
     }
-    if (!hasExistingOrderForDate(state.existingFiles, latestBriefDate)) {
+    if (!hasExistingOrderForDate(state.existingFiles, latestBriefDate, aid, CONFIG)) {
       missing.push(
         "盘前缺单提醒：账户 " +
           aid +
           " 尚未收到底稿日 " +
           latestBriefDate +
-          " 的交易指令（" +
+          " 的有效交易指令（" +
           (dryRun ? "DRY-RUN" : "请于 09:25 前补投") +
           "）"
       );
+    }
+  }
+  if (missing.length > 0 && !dryRun) {
+    try {
+      PropertiesService.getScriptProperties().setProperty(dedupKey, clock.dateStr);
+    } catch (_err) {
+      // 忽略写入失败
     }
   }
   return missing;
@@ -712,211 +999,307 @@ function runOrderBridgeInternal(options) {
     upgradeProposals: [],
   };
 
-  const rootFolder = _getRootFolder();
-  let accountsRoot = rootFolder;
-  for (let i = 0; i < CONFIG.PAPER_SUBPATH.length; i++) {
-    const next = _getChildFolder(accountsRoot, CONFIG.PAPER_SUBPATH[i], false);
-    if (!next) {
-      throw new Error("未找到模拟盘账户路径：" + CONFIG.PAPER_SUBPATH.join("/"));
+  let lock = null;
+  if (!dryRun) {
+    lock = LockService.getScriptLock();
+    if (!lock.tryLock(30000)) {
+      summary.skipped.push("lock_busy");
+      Logger.log("跳过本次执行：另一实例正在运行（LockService 忙）");
+      return summary;
     }
-    accountsRoot = next;
   }
 
-  // 预加载所有已配置账户目录与收件箱纯文本快照（通道 A：纯文本直通，绝不改动 mtime）
-  const accountStateMap = {};
-  const accountIds = Object.keys(CONFIG.ACCOUNTS);
-  for (let a = 0; a < accountIds.length; a++) {
-    const aid = accountIds[a];
-    const accFolder = _getChildFolder(accountsRoot, aid, false);
-    if (!accFolder) continue;
-    const inboxFolder = _getChildFolder(accFolder, "orders_inbox", !dryRun);
-    if (!inboxFolder) continue;
-    accountStateMap[aid] = {
-      accountFolder: accFolder,
-      inboxFolder: inboxFolder,
-      existingFiles: _listExistingPlainFiles(inboxFolder),
-    };
-  }
+  try {
+    const rootFolder = _getRootFolder();
+    let accountsRoot = rootFolder;
+    for (let i = 0; i < CONFIG.PAPER_SUBPATH.length; i++) {
+      const next = _getChildFolder(accountsRoot, CONFIG.PAPER_SUBPATH[i], false);
+      if (!next) {
+        throw new Error("未找到模拟盘账户路径：" + CONFIG.PAPER_SUBPATH.join("/"));
+      }
+      accountsRoot = next;
+    }
 
-  // 通道 B1：各账户 orders_inbox/ 内的 Google Doc
-  for (let a = 0; a < accountIds.length; a++) {
-    const aid = accountIds[a];
-    const state = accountStateMap[aid];
-    if (!state) continue;
-    const gdocs = [];
-    const fit = state.inboxFolder.getFiles();
-    while (fit.hasNext()) {
-      const f = fit.next();
-      if (f.getMimeType() === MimeType.GOOGLE_DOCS) {
-        gdocs.push(f);
+    // 预加载所有已配置账户目录与收件箱纯文本快照（通道 A：纯文本直通，绝不改动 mtime，仅补录缺失收据）
+    const accountStateMap = {};
+    const accountIds = Object.keys(CONFIG.ACCOUNTS);
+    for (let a = 0; a < accountIds.length; a++) {
+      const aid = accountIds[a];
+      const accFolder = _getChildFolder(accountsRoot, aid, false);
+      if (!accFolder) continue;
+      const inboxFolder = _getChildFolder(accFolder, "orders_inbox", !dryRun);
+      if (!inboxFolder) continue;
+      const existingFiles = _listExistingPlainFiles(inboxFolder);
+      accountStateMap[aid] = {
+        accountFolder: accFolder,
+        inboxFolder: inboxFolder,
+        existingFiles: existingFiles,
+      };
+      // 通道 A 收据补录：若已有合法订单文件但缺 cloud_receipts.json 记录，按首次发现的 mtime 绑定摘要
+      const expectedTrack = CONFIG.ACCOUNTS[aid].track;
+      const existingReceiptObj = _readJsonFile(accFolder, "cloud_receipts.json");
+      const receiptMap = (existingReceiptObj && existingReceiptObj.receipts && typeof existingReceiptObj.receipts === "object")
+        ? existingReceiptObj.receipts
+        : {};
+      for (let ef = 0; ef < existingFiles.length; ef++) {
+        const entry = existingFiles[ef];
+        if (!entry || !entry.content || !entry.content.trim()) continue;
+        try {
+          const ext = extractOrderJsonFromText(entry.content);
+          const val = validateOrderPayload(ext, CONFIG.ACCOUNTS, expectedTrack);
+          if (val.account_id && val.account_id !== aid) continue;
+          if (!receiptMap[val.as_of]) {
+            _recordCloudReceipt(
+              accFolder,
+              aid,
+              {
+                as_of: val.as_of,
+                filename: entry.name,
+                file_sha256: _computeSha256Hex(entry.content),
+                received_at: entry.mtimeShanghai || summary.timestamp,
+                source: "direct:" + entry.name,
+              },
+              dryRun
+            );
+            receiptMap[val.as_of] = true;
+          }
+        } catch (_err) {
+          // 忽略非合法/损坏文件（不为其出具云端收据）
+        }
       }
     }
-    for (let g = 0; g < gdocs.length; g++) {
-      const meta = parseAccountFromFilename(gdocs[g].getName());
-      _processGdocFile(
-        gdocs[g],
-        {
-          folderAccountId: aid,
-          filenameAccountId: meta ? meta.accountId : null,
-        },
-        state.accountFolder,
-        state.inboxFolder,
-        state.existingFiles,
-        alerts,
-        summary,
-        dryRun
-      );
-    }
-  }
 
-  // 通道 B2：stock_data_reports/ 根目录及 My Drive 根目录中严格匹配 ORDER_<account_id>_YYYYMMDD 的 Google Doc
-  const rootSearchFolders = [rootFolder, DriveApp.getRootFolder()];
-  const seenDocIds = {};
-  for (let r = 0; r < rootSearchFolders.length; r++) {
-    const folder = rootSearchFolders[r];
-    const fit = folder.getFilesByType(MimeType.GOOGLE_DOCS);
-    while (fit.hasNext()) {
-      const f = fit.next();
-      const fid = f.getId();
-      if (seenDocIds[fid]) continue;
-      const meta = parseAccountFromFilename(f.getName());
-      if (!meta || !Object.prototype.hasOwnProperty.call(CONFIG.ACCOUNTS, meta.accountId)) {
-        continue;
-      }
-      seenDocIds[fid] = true;
-      const state = accountStateMap[meta.accountId];
+    // 通道 B1：各账户 orders_inbox/ 内的 Google Doc
+    for (let a = 0; a < accountIds.length; a++) {
+      const aid = accountIds[a];
+      const state = accountStateMap[aid];
       if (!state) continue;
-      _processGdocFile(
-        f,
-        {
-          filenameAccountId: meta.accountId,
-        },
-        state.accountFolder,
-        state.inboxFolder,
-        state.existingFiles,
-        alerts,
-        summary,
-        dryRun
-      );
-    }
-  }
-
-  // 通道 C：Gmail 定时任务邮件（Gemini / ChatGPT Tasks / 伙伴邮件）
-  const processedLabel = dryRun ? null : _getOrCreateLabel(CONFIG.PROCESSED_GMAIL_LABEL);
-  const errorLabel = dryRun ? null : _getOrCreateLabel(CONFIG.ERROR_GMAIL_LABEL);
-  const threads = GmailApp.search(CONFIG.GMAIL_SEARCH_QUERY, 0, 50);
-  for (let t = 0; t < threads.length; t++) {
-    const thread = threads[t];
-    const messages = thread.getMessages();
-    let threadHandled = false;
-    let threadFailed = false;
-    for (let m = messages.length - 1; m >= 0; m--) {
-      const msg = messages[m];
-      const subject = msg.getSubject() || "";
-      const hasOrderTag = /\[ORDER\]/i.test(subject);
-      const subjectAid = parseAccountFromSubject(subject);
-      const senderEmail = extractEmailAddress(msg.getFrom() || "");
-      const bodyText = msg.getPlainBody() || "";
-
-      let extracted;
-      try {
-        extracted = extractOrderJsonFromText(bodyText);
-      } catch (err) {
-        if (hasOrderTag) {
-          const eMsg = "Gmail 订单解析失败 [" + subject + "]：" + (err && err.message ? err.message : String(err));
-          alerts.push(eMsg);
-          summary.errors.push(eMsg);
-          threadFailed = true;
+      const gdocs = [];
+      const fit = state.inboxFolder.getFiles();
+      while (fit.hasNext()) {
+        const f = fit.next();
+        if (f.getMimeType() === MimeType.GOOGLE_DOCS) {
+          gdocs.push(f);
         }
-        continue;
       }
-
-      let validated;
-      let resolvedAid;
-      try {
-        validated = validateOrderPayload(extracted, CONFIG.ACCOUNTS);
-        resolvedAid = resolveTargetAccountId(
-          validated,
-          { subjectAccountId: subjectAid, senderEmail: senderEmail },
-          CONFIG
+      for (let g = 0; g < gdocs.length; g++) {
+        const meta = parseAccountFromFilename(gdocs[g].getName());
+        _processGdocFile(
+          gdocs[g],
+          {
+            folderAccountId: aid,
+            filenameAccountId: meta ? meta.accountId : null,
+          },
+          state.accountFolder,
+          state.inboxFolder,
+          state.existingFiles,
+          alerts,
+          summary,
+          dryRun
         );
-      } catch (err) {
-        const eMsg = "Gmail 订单校验失败 [" + subject + "]：" + (err && err.message ? err.message : String(err));
-        alerts.push(eMsg);
-        summary.errors.push(eMsg);
-        threadFailed = true;
-        continue;
       }
+    }
 
-      if (!resolvedAid) {
-        if (hasOrderTag) {
-          const eMsg = "Gmail 订单无法定位账户 [" + subject + "]（发件人：" + senderEmail + "）";
+    // 通道 B2：stock_data_reports/ 根目录及 My Drive 根目录中严格匹配 ORDER_<account_id>_YYYYMMDD 的 Google Doc
+    const rootSearchFolders = [rootFolder, DriveApp.getRootFolder()];
+    const seenDocIds = {};
+    for (let r = 0; r < rootSearchFolders.length; r++) {
+      const folder = rootSearchFolders[r];
+      const fit = folder.getFilesByType(MimeType.GOOGLE_DOCS);
+      while (fit.hasNext()) {
+        const f = fit.next();
+        const fid = f.getId();
+        if (seenDocIds[fid]) continue;
+        const meta = parseAccountFromFilename(f.getName());
+        if (!meta || !Object.prototype.hasOwnProperty.call(CONFIG.ACCOUNTS, meta.accountId)) {
+          continue;
+        }
+        seenDocIds[fid] = true;
+        const state = accountStateMap[meta.accountId];
+        if (!state) continue;
+        _processGdocFile(
+          f,
+          {
+            filenameAccountId: meta.accountId,
+          },
+          state.accountFolder,
+          state.inboxFolder,
+          state.existingFiles,
+          alerts,
+          summary,
+          dryRun
+        );
+      }
+    }
+
+    // 通道 C：Gmail 定时任务邮件（逐封处理全线程，消息 ID 去重，严禁仅看最后一条或单次 break）
+    const processedLabel = dryRun ? null : _getOrCreateLabel(CONFIG.PROCESSED_GMAIL_LABEL);
+    const errorLabel = dryRun ? null : _getOrCreateLabel(CONFIG.ERROR_GMAIL_LABEL);
+    const orderMsgPropKey = "processed_order_msg_ids";
+    const processedOrderMsgs = _getProcessedMsgIds(orderMsgPropKey);
+    let orderMsgDirty = false;
+    const threads = GmailApp.search(CONFIG.GMAIL_SEARCH_QUERY, 0, 50);
+    for (let t = 0; t < threads.length; t++) {
+      const thread = threads[t];
+      const messages = thread.getMessages();
+      let threadHandledCount = 0;
+      let threadFailedCount = 0;
+      let threadUnprocessedRemaining = 0;
+      for (let m = 0; m < messages.length; m++) {
+        const msg = messages[m];
+        const msgId = msg.getId();
+        if (processedOrderMsgs[msgId]) continue;
+
+        const subject = msg.getSubject() || "";
+        const hasOrderTag = /\[ORDER\]/i.test(subject);
+        const subjectAid = parseAccountFromSubject(subject);
+        const senderEmail = extractEmailAddress(msg.getFrom() || "");
+        const bodyText = msg.getPlainBody() || "";
+
+        let extracted;
+        try {
+          extracted = extractOrderJsonFromText(bodyText);
+        } catch (err) {
+          if (hasOrderTag) {
+            const eMsg = "Gmail 订单解析失败 [" + subject + "]：" + (err && err.message ? err.message : String(err));
+            alerts.push(eMsg);
+            summary.errors.push(eMsg);
+            threadFailedCount++;
+            processedOrderMsgs[msgId] = true;
+            orderMsgDirty = true;
+          }
+          continue;
+        }
+
+        let validated;
+        let resolvedAid;
+        try {
+          const hintAid = extracted.account_id || subjectAid || null;
+          const expectedTrack = hintAid && CONFIG.ACCOUNTS[hintAid] ? CONFIG.ACCOUNTS[hintAid].track : null;
+          validated = validateOrderPayload(extracted, CONFIG.ACCOUNTS, expectedTrack);
+          resolvedAid = resolveTargetAccountId(
+            validated,
+            { subjectAccountId: subjectAid, senderEmail: senderEmail },
+            CONFIG
+          );
+        } catch (err) {
+          const eMsg = "Gmail 订单校验失败 [" + subject + "]：" + (err && err.message ? err.message : String(err));
           alerts.push(eMsg);
           summary.errors.push(eMsg);
-          threadFailed = true;
+          threadFailedCount++;
+          processedOrderMsgs[msgId] = true;
+          orderMsgDirty = true;
+          continue;
         }
-        continue;
+
+        if (!resolvedAid) {
+          if (hasOrderTag) {
+            const eMsg = "Gmail 订单无法定位账户 [" + subject + "]（发件人：" + senderEmail + "）";
+            alerts.push(eMsg);
+            summary.errors.push(eMsg);
+            threadFailedCount++;
+            processedOrderMsgs[msgId] = true;
+            orderMsgDirty = true;
+          }
+          continue;
+        }
+
+        const state = accountStateMap[resolvedAid];
+        if (!state) {
+          const eMsg = "Gmail 订单目标账户目录缺失：" + resolvedAid;
+          alerts.push(eMsg);
+          summary.errors.push(eMsg);
+          threadFailedCount++;
+          threadUnprocessedRemaining++;
+          continue;
+        }
+        if (!validated.account_id) {
+          validated.account_id = resolvedAid;
+        }
+        if (validated.track && CONFIG.ACCOUNTS[resolvedAid] && validated.track !== CONFIG.ACCOUNTS[resolvedAid].track) {
+          const eMsg =
+            "Gmail 订单校验失败 [" +
+            subject +
+            "]：track 与账户 " +
+            resolvedAid +
+            " 赛道不一致（" +
+            validated.track +
+            " != " +
+            CONFIG.ACCOUNTS[resolvedAid].track +
+            "）";
+          alerts.push(eMsg);
+          summary.errors.push(eMsg);
+          threadFailedCount++;
+          processedOrderMsgs[msgId] = true;
+          orderMsgDirty = true;
+          continue;
+        }
+        if (!validated.track && CONFIG.ACCOUNTS[resolvedAid]) {
+          validated.track = CONFIG.ACCOUNTS[resolvedAid].track;
+        }
+        const res = _writeOrderJsonIfAbsent(
+          state.accountFolder,
+          state.inboxFolder,
+          state.existingFiles,
+          resolvedAid,
+          validated,
+          "gmail:" + subject,
+          dryRun
+        );
+        if (res.written) {
+          summary.written.push(resolvedAid + "/" + res.filename);
+        } else {
+          summary.skipped.push(resolvedAid + "/" + res.filename + " (" + res.reason + ")");
+        }
+        processedOrderMsgs[msgId] = true;
+        orderMsgDirty = true;
+        threadHandledCount++;
       }
 
-      const state = accountStateMap[resolvedAid];
-      if (!state) {
-        const eMsg = "Gmail 订单目标账户目录缺失：" + resolvedAid;
-        alerts.push(eMsg);
-        summary.errors.push(eMsg);
-        threadFailed = true;
-        continue;
+      if (!dryRun) {
+        if (threadUnprocessedRemaining === 0 && threadHandledCount > 0 && threadFailedCount === 0) {
+          thread.addLabel(processedLabel);
+        } else if (threadFailedCount > 0) {
+          thread.addLabel(errorLabel);
+        }
       }
-      if (!validated.account_id) {
-        validated.account_id = resolvedAid;
-      }
-      const res = _writeOrderJsonIfAbsent(
-        state.inboxFolder,
-        state.existingFiles,
-        validated,
-        "gmail:" + subject,
-        dryRun
-      );
-      if (res.written) {
-        summary.written.push(resolvedAid + "/" + res.filename);
-      } else {
-        summary.skipped.push(resolvedAid + "/" + res.filename + " (" + res.reason + ")");
-      }
-      threadHandled = true;
-      break;
+    }
+    if (orderMsgDirty) {
+      _saveProcessedMsgIds(orderMsgPropKey, processedOrderMsgs, dryRun);
     }
 
-    if (!dryRun) {
-      if (threadHandled) {
-        thread.addLabel(processedLabel);
-      } else if (threadFailed) {
-        thread.addLabel(errorLabel);
+    // 通道 D：红队周度复盘报告自动归档与经验台账沉淀（原生 .md + Drive Google Doc + Gmail [REVIEW]）
+    _runReviewBridge(rootFolder, alerts, summary, dryRun);
+
+    // 盘前缺单巡检（北京时间工作日 08:30–09:20 触发，每日去重告警）
+    const missingAlerts = checkMissingDailyOrders(rootFolder, accountStateMap, dryRun);
+    if (missingAlerts.length > 0) {
+      summary.missingAlerts = missingAlerts;
+      for (let k = 0; k < missingAlerts.length; k++) {
+        alerts.push(missingAlerts[k]);
+      }
+    }
+
+    // 统一发送单封汇总告警邮件（正常且无缺单时完全静默）
+    if (alerts.length > 0 && !dryRun) {
+      const recipient = _getAlertRecipient();
+      if (recipient) {
+        const mailSubject = "[模拟盘订单桥接告警] " + summary.timestamp + "（" + alerts.length + " 条）";
+        const mailBody = alerts.join("\n") + "\n\n本次已写入：" + (summary.written.join(", ") || "无");
+        MailApp.sendEmail(recipient, mailSubject, mailBody);
+      }
+    }
+
+    return summary;
+  } finally {
+    if (lock) {
+      try {
+        lock.releaseLock();
+      } catch (_err) {
+        // 忽略释放锁异常
       }
     }
   }
-
-  // 通道 D：红队周度复盘报告自动归档与经验台账沉淀（Drive Google Doc + Gmail [REVIEW]）
-  _runReviewBridge(rootFolder, alerts, summary, dryRun);
-
-  // 盘前缺单巡检（仅北京时间工作日 08:xx 触发）
-  const missingAlerts = checkMissingDailyOrders(rootFolder, accountStateMap, dryRun);
-  if (missingAlerts.length > 0) {
-    summary.missingAlerts = missingAlerts;
-    for (let k = 0; k < missingAlerts.length; k++) {
-      alerts.push(missingAlerts[k]);
-    }
-  }
-
-  // 统一发送单封汇总告警邮件（正常且无缺单时完全静默）
-  if (alerts.length > 0 && !dryRun) {
-    const recipient = _getAlertRecipient();
-    if (recipient) {
-      const mailSubject = "[模拟盘订单桥接告警] " + summary.timestamp + "（" + alerts.length + " 条）";
-      const mailBody = alerts.join("\n") + "\n\n本次已写入：" + (summary.written.join(", ") || "无");
-      MailApp.sendEmail(recipient, mailSubject, mailBody);
-    }
-  }
-
-  return summary;
 }
 
 function _getAlertRecipient() {
@@ -989,7 +1372,25 @@ function _archiveReviewReport(reviewsFolder, isoDate, rawText, subject, sourceDe
         "）"
     );
   }
-  _upsertTextFile(reviewsFolder, "redteam_latest.md", body, dryRun);
+  const latestDatePropKey = "redteam_latest_date";
+  let curLatestDate = "";
+  try {
+    curLatestDate = PropertiesService.getScriptProperties().getProperty(latestDatePropKey) || "";
+  } catch (_err) {
+    curLatestDate = "";
+  }
+  if (isLaterOrEqualDate(isoDate, curLatestDate)) {
+    _upsertTextFile(reviewsFolder, "redteam_latest.md", body, dryRun);
+    if (!dryRun) {
+      try {
+        PropertiesService.getScriptProperties().setProperty(latestDatePropKey, isoDate);
+      } catch (_err) {
+        // 忽略属性写入失败
+      }
+    }
+  } else {
+    Logger.log("跳过覆盖 redteam_latest.md：历史补归档 " + isoDate + " 早于当前最新 " + curLatestDate);
+  }
 
   const lessons = extractLessonsFromReview(cleanText);
   if (lessons.length > 0) {
@@ -1016,19 +1417,33 @@ function _archiveReviewReport(reviewsFolder, isoDate, rawText, subject, sourceDe
   }
 
   if (hasUpgradeProposal(cleanText, subject)) {
-    summary.upgradeProposals.push(isoDate + " (" + sourceDesc + ")");
-    if (!dryRun) {
-      const recipient = _getAlertRecipient();
-      if (recipient) {
-        const pSubject = "[模拟盘月度升级提案] " + isoDate + "（待你拍板）";
-        const pBody =
-          "系统在最新红队复盘中检测到【月度升级提案】，未自动修改任何现行交易提示词。\n" +
-          "来源：" + sourceDesc + "\n" +
-          "已归档至 Google Drive：paper_trading/reviews/" + datedFilename + "\n\n" +
-          "若你认可升级，请在 Antigravity 中说「按本月提案升级 Skill 版本」。\n\n" +
-          "—— 报告摘要 ——\n" +
-          cleanText.slice(0, 3000);
-        MailApp.sendEmail(recipient, pSubject, pBody);
+    const monthKey = "upgrade_proposal_sent_" + isoDate.slice(0, 7);
+    let alreadySent = false;
+    try {
+      alreadySent = PropertiesService.getScriptProperties().getProperty(monthKey) === "1";
+    } catch (_err) {
+      alreadySent = false;
+    }
+    if (!alreadySent) {
+      summary.upgradeProposals.push(isoDate + " (" + sourceDesc + ")");
+      if (!dryRun) {
+        const recipient = _getAlertRecipient();
+        if (recipient) {
+          const pSubject = "[模拟盘月度升级提案] " + isoDate + "（待你拍板）";
+          const pBody =
+            "系统在最新红队复盘中检测到【月度升级提案】，未自动修改任何现行交易提示词。\n" +
+            "来源：" + sourceDesc + "\n" +
+            "已归档至 Google Drive：paper_trading/reviews/" + datedFilename + "\n\n" +
+            "若你认可升级，请在 Antigravity 中说「按本月提案升级 Skill 版本」。\n\n" +
+            "—— 报告摘要 ——\n" +
+            cleanText.slice(0, 3000);
+          MailApp.sendEmail(recipient, pSubject, pBody);
+          try {
+            PropertiesService.getScriptProperties().setProperty(monthKey, "1");
+          } catch (_err) {
+            // 忽略属性写入失败
+          }
+        }
       }
     }
   }
@@ -1037,6 +1452,57 @@ function _archiveReviewReport(reviewsFolder, isoDate, rawText, subject, sourceDe
 function _runReviewBridge(rootFolder, alerts, summary, dryRun) {
   const reviewsFolder = _getReviewsFolder(rootFolder, !dryRun);
   if (!reviewsFolder) return;
+
+  // 复盘通道 A：扫描 reviews/ 下原生 redteam_YYYYMMDD.md 文件（补录经验台账、单调更新 latest 与月度提案）
+  const nativeRe = /^redteam_(\d{4})(\d{2})(\d{2})\.md$/i;
+  let existingLedgerText = "";
+  const ledCheckIt = reviewsFolder.getFilesByName("redteam_lessons_ledger.md");
+  while (ledCheckIt.hasNext()) {
+    const lf = ledCheckIt.next();
+    if (lf.getMimeType() !== MimeType.GOOGLE_DOCS && lf.getMimeType() !== MimeType.GOOGLE_SHEETS) {
+      existingLedgerText = lf.getBlob().getDataAsString("UTF-8");
+      break;
+    }
+  }
+  let curLatestDate = "";
+  try {
+    curLatestDate = PropertiesService.getScriptProperties().getProperty("redteam_latest_date") || "";
+  } catch (_err) {
+    curLatestDate = "";
+  }
+  const nIt = reviewsFolder.getFiles();
+  while (nIt.hasNext()) {
+    const nf = nIt.next();
+    if (nf.getMimeType() === MimeType.GOOGLE_DOCS || nf.getMimeType() === MimeType.GOOGLE_SHEETS) {
+      continue;
+    }
+    const nm = nativeRe.exec(nf.getName());
+    if (!nm) continue;
+    const nIso = nm[1] + "-" + nm[2] + "-" + nm[3];
+    if (!isValidIsoDate(nIso)) continue;
+    const needsLedger = existingLedgerText.indexOf("## " + nIso) === -1;
+    const needsLatest = !curLatestDate || nIso > curLatestDate;
+    if (!needsLedger && !needsLatest) continue;
+    try {
+      const rawText = nf.getBlob().getDataAsString("UTF-8");
+      _archiveReviewReport(
+        reviewsFolder,
+        nIso,
+        rawText,
+        nf.getName(),
+        "md:" + nf.getName(),
+        summary,
+        dryRun
+      );
+      if (isLaterOrEqualDate(nIso, curLatestDate)) curLatestDate = nIso;
+      existingLedgerText += "\n## " + nIso + "\n";
+    } catch (err) {
+      const msg = "原生复盘文件处理失败 [" + nf.getName() + "]：" + (err && err.message ? err.message : String(err));
+      alerts.push(msg);
+      summary.errors.push(msg);
+      Logger.log(msg);
+    }
+  }
 
   // 复盘通道 B：reviews/、stock_data_reports/ 根目录及 My Drive 根目录中的 REVIEW_YYYYMMDD* Google Doc
   const searchFolders = [reviewsFolder, rootFolder, DriveApp.getRootFolder()];
@@ -1078,20 +1544,40 @@ function _runReviewBridge(rootFolder, alerts, summary, dryRun) {
     }
   }
 
-  // 复盘通道 C：Gmail [REVIEW] 邮件自动归档与台账沉淀
+  // 复盘通道 C：Gmail [REVIEW] 邮件自动归档与台账沉淀（仅允许管理员白名单 + 全线程消息 ID 去重）
+  const allowedReviewSet = {};
+  const revSenders = Array.isArray(CONFIG.ALLOWED_REVIEW_SENDERS) ? CONFIG.ALLOWED_REVIEW_SENDERS : CONFIG.ADMIN_EMAILS || [];
+  for (let s = 0; s < revSenders.length; s++) {
+    allowedReviewSet[String(revSenders[s]).trim().toLowerCase()] = true;
+  }
   const processedRevLabel = dryRun ? null : _getOrCreateLabel(CONFIG.PROCESSED_REVIEW_GMAIL_LABEL);
   const errorRevLabel = dryRun ? null : _getOrCreateLabel(CONFIG.ERROR_REVIEW_GMAIL_LABEL);
+  const revMsgPropKey = "processed_review_msg_ids";
+  const processedRevMsgs = _getProcessedMsgIds(revMsgPropKey);
+  let revMsgDirty = false;
   const threads = GmailApp.search(CONFIG.REVIEW_GMAIL_SEARCH_QUERY, 0, 20);
   for (let t = 0; t < threads.length; t++) {
     const thread = threads[t];
     const messages = thread.getMessages();
-    let handled = false;
-    let failed = false;
-    for (let m = messages.length - 1; m >= 0; m--) {
+    let handledCount = 0;
+    let failedCount = 0;
+    for (let m = 0; m < messages.length; m++) {
       const msg = messages[m];
+      const msgId = msg.getId();
+      if (processedRevMsgs[msgId]) continue;
       const bodyText = msg.getPlainBody() || "";
       if (!bodyText.trim()) continue;
       const subject = msg.getSubject() || "";
+      const senderEmail = extractEmailAddress(msg.getFrom() || "");
+      if (!senderEmail || !allowedReviewSet[senderEmail]) {
+        const eMsg = "Gmail 复盘发件人未授权 [" + subject + "]（" + (senderEmail || "未知") + "），已拒收";
+        alerts.push(eMsg);
+        summary.errors.push(eMsg);
+        failedCount++;
+        processedRevMsgs[msgId] = true;
+        revMsgDirty = true;
+        continue;
+      }
       const isoDate =
         parseReviewFromSubject(subject) ||
         Utilities.formatDate(msg.getDate(), CONFIG.TIMEZONE, "yyyy-MM-dd");
@@ -1105,22 +1591,26 @@ function _runReviewBridge(rootFolder, alerts, summary, dryRun) {
           summary,
           dryRun
         );
-        handled = true;
+        handledCount++;
       } catch (err) {
         const eMsg = "Gmail 复盘归档失败 [" + subject + "]：" + (err && err.message ? err.message : String(err));
         alerts.push(eMsg);
         summary.errors.push(eMsg);
-        failed = true;
+        failedCount++;
       }
-      break;
+      processedRevMsgs[msgId] = true;
+      revMsgDirty = true;
     }
     if (!dryRun) {
-      if (handled) {
+      if (handledCount > 0 && failedCount === 0) {
         thread.addLabel(processedRevLabel);
-      } else if (failed) {
+      } else if (failedCount > 0) {
         thread.addLabel(errorRevLabel);
       }
     }
+  }
+  if (revMsgDirty) {
+    _saveProcessedMsgIds(revMsgPropKey, processedRevMsgs, dryRun);
   }
 }
 
@@ -1137,9 +1627,13 @@ if (typeof module !== "undefined" && module.exports) {
     parseAccountFromFilename,
     parseAccountFromSubject,
     extractEmailAddress,
+    getAllowedAccountsForSender,
     resolveTargetAccountId,
     extractLatestBriefDate,
     hasExistingOrderForDate,
+    isPreMarketCheckWindow,
+    isLaterOrEqualDate,
+    upsertCloudReceipt,
     parseReviewFromFilename,
     parseReviewFromSubject,
     extractLessonsFromReview,

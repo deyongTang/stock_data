@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import os
 import sqlite3
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .engine import PaperError, _project_root
+from .engine import PaperError, SHANGHAI_TZ, _project_root
 
 _PROMPT_FILES = (
     "SKILL.md",
@@ -398,7 +400,9 @@ def _render_account_portfolio(
             if thesis_val:
                 extras.append(f"入场逻辑：{th_s}")
             extra_txt = f"（{'，'.join(extras)}）" if extras else ""
-            held_lines_for_llm.append(f"{code} {p['name']} {sh} 股（可卖 {sellable} 股）成本 {avg_c:.3f}{extra_txt}")
+            held_lines_for_llm.append(
+                f"{code} {p['name']} {sh} 股（可卖 {sellable} 股，次交易日预计可卖 {sh} 股）成本 {avg_c:.3f}{extra_txt}"
+            )
     else:
         md.append("当前空仓（100% 现金）。")
 
@@ -677,17 +681,53 @@ def export_paper_reports(
             )
 
     prompts_synced: list[str] = []
+    prompts_sha256: dict[str, str] = {}
     if gd_prompts is not None:
         prompts_root = _project_root() / "prompts"
         for fname in _PROMPT_FILES:
             src_prompt = prompts_root / fname
             if src_prompt.is_file():
-                _atomic_write_bytes(gd_prompts / fname, src_prompt.read_bytes())
+                p_bytes = src_prompt.read_bytes()
+                _atomic_write_bytes(gd_prompts / fname, p_bytes)
                 prompts_synced.append(fname)
+                prompts_sha256[fname] = hashlib.sha256(p_bytes).hexdigest()
+
+    # 全部账户持仓与提示词落盘完成后最后写入不可变发布清单（防 AI 读到跨批次混合文件）
+    accounts_manifest: dict[str, dict[str, str]] = {}
+    for acc in enabled_accounts:
+        aid = acc["account_id"]
+        port_path = out_dir / "accounts" / aid / "portfolio_latest.md"
+        if port_path.is_file():
+            accounts_manifest[aid] = {
+                "track": str(acc["track"]),
+                "portfolio_sha256": hashlib.sha256(port_path.read_bytes()).hexdigest(),
+            }
+    generated_at = datetime.now(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    digest_src = json.dumps(
+        {"trade_date": target_date, "accounts": accounts_manifest, "prompts": prompts_sha256},
+        sort_keys=True,
+        ensure_ascii=False,
+    ).encode("utf-8")
+    release_id = f"{target_date.replace('-', '')}-{hashlib.sha256(digest_src).hexdigest()[:10]}"
+    manifest_payload = {
+        "schema_version": 1,
+        "release_id": release_id,
+        "trade_date": target_date,
+        "generated_at": generated_at,
+        "accounts": accounts_manifest,
+        "prompts_sha256": prompts_sha256,
+    }
+    manifest_bytes = (json.dumps(manifest_payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    manifest_path = out_dir / "release_manifest.json"
+    _atomic_write_bytes(manifest_path, manifest_bytes)
+    if gd_paper is not None:
+        _atomic_write_bytes(gd_paper / "release_manifest.json", manifest_bytes)
 
     return {
         "local_dir": str(out_dir),
         "sync_dir": str(sync_dir) if sync_dir is not None else None,
         "local_files": written_local,
         "prompts_synced": prompts_synced,
+        "release_id": release_id,
+        "release_manifest": str(manifest_path),
     }

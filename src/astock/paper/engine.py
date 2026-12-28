@@ -389,11 +389,37 @@ def _should_skip_inbox_file(path: Path) -> bool:
     if name.startswith("."):
         return True
     upper = name.upper()
-    if upper.startswith(("TEMPLATE_", "README", "EXAMPLE")):
+    if upper.startswith(("TEMPLATE_", "README", "EXAMPLE", "RECEIPTS_", "CLOUD_RECEIPT")):
         return True
     if path.suffix.lower() not in _VALID_EXTS:
         return True
     return False
+
+
+def _load_cloud_receipts(account_dirs: Sequence[Path]) -> dict[str, dict[str, Any]]:
+    """读取可选的 cloud_receipts.json（按 as_of 索引），绑定云端收单时间戳与摘要。"""
+    merged: dict[str, dict[str, Any]] = {}
+    for acc_dir in account_dirs:
+        rpath = acc_dir / "cloud_receipts.json"
+        if not rpath.is_file():
+            continue
+        try:
+            raw = json.loads(rpath.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        items = raw.get("receipts") if isinstance(raw, dict) and isinstance(raw.get("receipts"), dict) else raw
+        if not isinstance(items, dict):
+            continue
+        for k, v in items.items():
+            if not isinstance(v, dict):
+                continue
+            as_of_key = str(v.get("as_of") or k).strip()
+            if not as_of_key:
+                continue
+            prev = merged.get(as_of_key)
+            if prev is None or str(v.get("received_at") or "") < str(prev.get("received_at") or "9999"):
+                merged[as_of_key] = dict(v, as_of=as_of_key)
+    return merged
 
 
 def parse_order_document(
@@ -594,10 +620,20 @@ def _ingest_account_inbox(
     account: dict[str, Any],
     inbox_dirs: list[Path],
     watch_pool_codes: Sequence[str],
+    *,
+    cloud_receipts: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """扫描单个账户的本地+云盘收件箱，隔离坏文件/冲突文件，不触碰源目录任何文件。"""
     aid = account["account_id"]
-    stats = {"ingested": 0, "updated": 0, "errors": 0, "ignored_settled": 0, "rejected_late": 0}
+    acct_track = account["track"]
+    stats: dict[str, Any] = {
+        "ingested": 0,
+        "updated": 0,
+        "errors": 0,
+        "ignored_settled": 0,
+        "rejected_late": 0,
+        "missing_synced_asofs": [],
+    }
     candidates_by_asof: dict[str, dict[str, dict[str, Any]]] = {}
 
     for inbox in inbox_dirs:
@@ -652,7 +688,40 @@ def _ingest_account_inbox(
                 stats["errors"] += 1
                 continue
 
+            doc_track = parsed.get("track")
+            if doc_track is not None and doc_track != acct_track:
+                with conn:
+                    _record_inbox_error(
+                        conn,
+                        aid,
+                        fpath.name,
+                        file_sha,
+                        "track_mismatch",
+                        f"指令声明赛道 {doc_track!r} 与账户配置赛道 {acct_track!r} 不一致，已拒收",
+                    )
+                stats["errors"] += 1
+                continue
+
             submitted_at = datetime.fromtimestamp(fpath.stat().st_mtime, tz=SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M:%S")
+            receipt = (cloud_receipts or {}).get(parsed["as_of"])
+            if receipt is not None:
+                r_sha = str(receipt.get("file_sha256") or "").strip().lower()
+                if r_sha and r_sha != file_sha.lower():
+                    with conn:
+                        _record_inbox_error(
+                            conn,
+                            aid,
+                            fpath.name,
+                            file_sha,
+                            "receipt_sha_mismatch",
+                            f"文件摘要与云端收据不一致（expected={r_sha[:12]}, got={file_sha[:12]}），已拒收",
+                        )
+                    stats["errors"] += 1
+                    continue
+                r_time = str(receipt.get("received_at") or "").strip()
+                if len(r_time) >= 19:
+                    submitted_at = r_time[:19]
+
             bucket = candidates_by_asof.setdefault(parsed["as_of"], {})
             if file_sha not in bucket:
                 bucket[file_sha] = {
@@ -664,6 +733,21 @@ def _ingest_account_inbox(
 
     last_settled = _get_last_settled_date(conn, aid)
     now = _now_local()
+
+    # 检测云端已出具收据但本地尚未同步到的订单日期，交由调用方暂停推进 NAV（防永久漏结算）
+    missing_synced: list[str] = []
+    for r_asof in sorted((cloud_receipts or {}).keys()):
+        if r_asof in candidates_by_asof:
+            continue
+        exists_db = conn.execute(
+            "SELECT 1 FROM paper_order_batch WHERE account_id=? AND as_of=?",
+            (aid, r_asof),
+        ).fetchone()
+        if exists_db is not None:
+            continue
+        if last_settled is None or r_asof >= last_settled:
+            missing_synced.append(r_asof)
+    stats["missing_synced_asofs"] = missing_synced
 
     for as_of, sha_map in sorted(candidates_by_asof.items()):
         existing = conn.execute(
@@ -723,7 +807,7 @@ def _ingest_account_inbox(
                     (
                         aid,
                         as_of,
-                        parsed.get("track") or account["track"],
+                        acct_track,
                         parsed.get("model"),
                         prompt_ver,
                         source_file,
@@ -788,7 +872,7 @@ def _ingest_account_inbox(
                         WHERE batch_id=?
                         """,
                         (
-                            parsed.get("track") or account["track"],
+                            acct_track,
                             parsed.get("model"),
                             prompt_ver,
                             source_file,
@@ -814,7 +898,7 @@ def _ingest_account_inbox(
                 (
                     aid,
                     as_of,
-                    parsed.get("track") or account["track"],
+                    acct_track,
                     parsed.get("model"),
                     prompt_ver,
                     source_file,
@@ -1394,6 +1478,7 @@ def _settle_account_day(
     holding_only_codes: set[str] | None = None,
     paused_codes: set[str] | None = None,
     sell_only_codes: set[str] | None = None,
+    enabled_codes: set[str] | None = None,
     account_max_weight_pct: float | None = None,
     is_etf: bool = False,
     etf_meta_by_code: dict[str, dict[str, Any]] | None = None,
@@ -1401,6 +1486,8 @@ def _settle_account_day(
 ) -> dict[str, Any]:
     """在单事务内完成某账户在单个交易日 D 的 T+1 解锁、撮合、账本更新与净值快照。"""
     aid = account["account_id"]
+    acct_track = account["track"]
+    limit_tol = 0.001 if is_etf else 0.01
     now = _now_local()
     enforce_t1 = bool(risk_limits["enforce_t_plus_1"])
     auto_stop = bool(risk_limits["auto_stop_loss"])
@@ -1600,7 +1687,7 @@ def _settle_account_day(
         for pb in pending_batches:
             b_id = pb["batch_id"]
             b_asof = pb["as_of"]
-            track = pb["track"] or account["track"]
+            track = acct_track
             sub_at = str(pb["submitted_at"] or "").strip()
             if b_asof >= trade_date:
                 # 当日或未来盘后指令绝不能在当日撮合
@@ -1610,7 +1697,19 @@ def _settle_account_day(
                 ref_idx = max((i for d, i in td_index.items() if d <= b_asof), default=-1)
                 age = (cur_idx - ref_idx) if ref_idx >= 0 else -1
                 if ref_idx >= 0 and 1 <= age <= 5:
-                    if enforce_cutoff and sub_at and sub_at > cutoff_str:
+                    if enforce_cutoff and not sub_at:
+                        reason_c = "缺少有效提交时间(submitted_at)，开启截单门禁时拒收"
+                        conn.execute(
+                            "UPDATE paper_order_batch SET status='rejected_after_cutoff', message=?, settled_date=? WHERE batch_id=?",
+                            (reason_c, trade_date, b_id),
+                        )
+                        conn.execute(
+                            "UPDATE paper_order_event SET status='rejected_after_cutoff', exec_date=?, reason=? WHERE batch_id=? AND status='pending'",
+                            (trade_date, reason_c, b_id),
+                        )
+                        expired_batches += 1
+                        continue
+                    if enforce_cutoff and sub_at > cutoff_str:
                         # 周频指令晚于当日盘前截单线：当日不撮合，顺延至下一交易日
                         continue
                     eligible_weekly.append((b_id, b_asof, track, age))
@@ -1624,8 +1723,12 @@ def _settle_account_day(
             else:
                 # A_daily：仅 as_of == prev_trade_date 生效
                 if prev_trade_date is not None and b_asof == prev_trade_date:
-                    if enforce_cutoff and sub_at and sub_at > cutoff_str:
-                        reason_c = f"文件提交时间({sub_at})晚于执行日盘前截单线({cutoff_str})，严防盘后偷看行情"
+                    if enforce_cutoff and (not sub_at or sub_at > cutoff_str):
+                        reason_c = (
+                            "缺少有效提交时间(submitted_at)，开启截单门禁时拒收"
+                            if not sub_at
+                            else f"文件提交时间({sub_at})晚于执行日盘前截单线({cutoff_str})，严防盘后偷看行情"
+                        )
                         conn.execute(
                             "UPDATE paper_order_batch SET status='rejected_after_cutoff', message=?, settled_date=? WHERE batch_id=?",
                             (reason_c, trade_date, b_id),
@@ -1650,18 +1753,34 @@ def _settle_account_day(
                     expired_batches += 1
 
         if eligible_weekly:
-            # pending_batches 已按 as_of ASC 排序；同一交易日仅保留最新有效周批次，旧周批次立即替代落态
-            newest_id, newest_asof, newest_track, newest_age = eligible_weekly[-1]
-            for old_id, _old_asof, _old_track, _old_age in eligible_weekly[:-1]:
-                _finalize_weekly_batch(
-                    old_id,
-                    batch_msg=f"被新周批次 {newest_asof} 替代",
-                    hold_reason=f"被新周批次 {newest_asof} 替代，持有观察窗口自然结束",
-                    other_reason=f"被新周批次 {newest_asof} 替代而过期",
-                )
-            active_batch_ids.append(newest_id)
-            ev_track_map[newest_id] = newest_track
-            batch_age_map[newest_id] = newest_age
+            # 过滤掉空批次（0 条 pending 事件），严禁空新周批次隐式撤销仍在生效的旧周止损保护
+            non_empty_weekly: list[tuple[int, str, str, int]] = []
+            for item in eligible_weekly:
+                cand_id = item[0]
+                pend_cnt = conn.execute(
+                    "SELECT COUNT(*) FROM paper_order_event WHERE batch_id=? AND status='pending'",
+                    (cand_id,),
+                ).fetchone()[0]
+                if pend_cnt == 0:
+                    conn.execute(
+                        "UPDATE paper_order_batch SET status='settled', settled_date=?, message=? WHERE batch_id=?",
+                        (trade_date, "空指令批次，不替代有效旧周批次保护", cand_id),
+                    )
+                else:
+                    non_empty_weekly.append(item)
+            if non_empty_weekly:
+                # pending_batches 已按 as_of ASC 排序；同一交易日仅保留最新有效非空周批次
+                newest_id, newest_asof, newest_track, newest_age = non_empty_weekly[-1]
+                for old_id, _old_asof, _old_track, _old_age in non_empty_weekly[:-1]:
+                    _finalize_weekly_batch(
+                        old_id,
+                        batch_msg=f"被新周批次 {newest_asof} 替代",
+                        hold_reason=f"被新周批次 {newest_asof} 替代，持有观察窗口自然结束",
+                        other_reason=f"被新周批次 {newest_asof} 替代而过期",
+                    )
+                active_batch_ids.append(newest_id)
+                ev_track_map[newest_id] = newest_track
+                batch_age_map[newest_id] = newest_age
 
         pending_events: list[dict[str, Any]] = []
         if active_batch_ids:
@@ -1770,8 +1889,14 @@ def _settle_account_day(
                 continue
 
             bar = quotes.get((code, trade_date))
+            ev_track = ev_track_map.get(ev["batch_id"]) or acct_track
+            ev_age = batch_age_map.get(ev["batch_id"], 5)
+            action = ev["action"]
             if bar is None or bar["volume_shares"] is None or bar["volume_shares"] <= 0:
-                _mark_event(ev["event_id"], "suspended", "当日停牌或无成交量", code)
+                if _is_weekly_track(ev_track) and action == "清仓止损" and ev_age < 5:
+                    _mark_event(ev["event_id"], "pending", f"{trade_date} 停牌或无成交量，周频止损待续挂", code)
+                else:
+                    _mark_event(ev["event_id"], "suspended", "当日停牌或无成交量", code)
                 continue
             prev_close = _get_prev_close(code)
             if prev_close is None or prev_close <= 0:
@@ -1782,13 +1907,15 @@ def _settle_account_day(
                 etf_limit_pct=(float(etf_meta[code]["limit_pct"]) if (is_etf and code in etf_meta) else None),
             )
             o_p, h_p, l_p = float(bar["open"]), float(bar["high"]), float(bar["low"])
-            if o_p <= limit_down + 0.01 and h_p <= limit_down + 0.01:
-                _mark_event(ev["event_id"], "limit_down_locked", f"一字跌停封死（跌停价 {limit_down:.2f}）", code)
+            if o_p <= limit_down + limit_tol and h_p <= limit_down + limit_tol:
+                if _is_weekly_track(ev_track) and action == "清仓止损" and ev_age < 5:
+                    _mark_event(ev["event_id"], "pending", f"{trade_date} 一字跌停封死（跌停价 {limit_down:.2f}），周频止损待续挂", code)
+                else:
+                    _mark_event(ev["event_id"], "limit_down_locked", f"一字跌停封死（跌停价 {limit_down:.2f}）", code)
                 continue
 
             fill_price: float | None = None
             ot = (ev.get("order_type") or "").lower()
-            action = ev["action"]
             if action == "清仓止损":
                 t_low = ev.get("trigger_price_low")
                 t_high = ev.get("trigger_price_high")
@@ -1802,7 +1929,7 @@ def _settle_account_day(
                     elif l_p <= stop_p:
                         fill_price = float(stop_p)
                     else:
-                        if _is_weekly_track(ev_track_map.get(ev["batch_id"]) or account["track"]):
+                        if _is_weekly_track(ev_track):
                             _mark_event(ev["event_id"], "pending", f"{trade_date} 最低价 {l_p:.2f} 未触及止损价 {stop_p:.2f}，待续挂", code)
                         else:
                             _mark_event(ev["event_id"], "unfilled_stop_not_triggered", f"最低价 {l_p:.2f} 未触及止损价 {stop_p:.2f}", code)
@@ -1876,21 +2003,31 @@ def _settle_account_day(
             ):
                 sellable = int(pos["sellable_shares"]) if enforce_t1 else int(pos["shares"])
                 prev_close = _get_prev_close(code)
+                ref_close = closes_by_code.get(code, {}).get(ev["as_of"])
+                if ref_close is None or ref_close <= 0:
+                    ref_close = prev_close
+                ev_track = ev_track_map.get(ev["batch_id"]) or acct_track
+                ev_age = batch_age_map.get(ev["batch_id"], 5)
                 bar = quotes.get((code, trade_date))
+                locked_down_hit = False
                 if (
                     sellable > 0
                     and prev_close is not None
-                    and sl_p < prev_close
+                    and ref_close is not None
+                    and sl_p < ref_close
                     and bar is not None
                     and bar["volume_shares"] is not None
                     and bar["volume_shares"] > 0
                 ):
                     _, limit_down = _price_limits(
-                prev_close, code, name,
-                etf_limit_pct=(float(etf_meta[code]["limit_pct"]) if (is_etf and code in etf_meta) else None),
-            )
+                        prev_close, code, name,
+                        etf_limit_pct=(float(etf_meta[code]["limit_pct"]) if (is_etf and code in etf_meta) else None),
+                    )
                     o_p, h_p, l_p = float(bar["open"]), float(bar["high"]), float(bar["low"])
-                    if not (o_p <= limit_down + 0.01 and h_p <= limit_down + 0.01) and l_p <= sl_p:
+                    is_locked_down = o_p <= limit_down + limit_tol and h_p <= limit_down + limit_tol
+                    if is_locked_down and l_p <= sl_p:
+                        locked_down_hit = True
+                    elif (not is_locked_down) and l_p <= sl_p:
                         stop_fill = o_p if o_p <= sl_p else float(sl_p)
                         _exec_sell(
                             ev,
@@ -1902,8 +2039,11 @@ def _settle_account_day(
                             f"持有期间跌破止损线 {sl_p:.2f}，自动止损保护成交",
                         )
                         continue
-                if _is_weekly_track(ev_track_map.get(ev["batch_id"]) or account["track"]) and batch_age_map.get(ev["batch_id"], 5) < 5:
+                if _is_weekly_track(ev_track) and ev_age < 5:
                     _mark_event(ev["event_id"], "pending", f"{trade_date} 持有观察中，止损保护 {sl_p:.2f} 持续生效", code)
+                    continue
+                if locked_down_hit:
+                    _mark_event(ev["event_id"], "limit_down_locked", f"跌破止损线 {sl_p:.2f} 但一字跌停封死无法成交", code)
                     continue
             _mark_event(ev["event_id"], "no_action", "按指令保持不动", code)
 
@@ -1935,6 +2075,14 @@ def _settle_account_day(
                     code,
                 )
                 continue
+            if enabled_codes is not None and code not in enabled_codes:
+                _mark_event(
+                    ev["event_id"],
+                    "rejected_not_in_account_watchlist",
+                    "该标的不在当前账户自选股白名单中，禁止跨户买入",
+                    code,
+                )
+                continue
             bar = quotes.get((code, trade_date))
             if bar is None or bar["volume_shares"] is None or bar["volume_shares"] <= 0:
                 _mark_event(ev["event_id"], "suspended", "当日停牌或无成交量", code)
@@ -1948,7 +2096,7 @@ def _settle_account_day(
                 etf_limit_pct=(float(etf_meta[code]["limit_pct"]) if (is_etf and code in etf_meta) else None),
             )
             o_p, l_p = float(bar["open"]), float(bar["low"])
-            if o_p >= limit_up - 0.01 and l_p >= limit_up - 0.01:
+            if o_p >= limit_up - limit_tol and l_p >= limit_up - limit_tol:
                 _mark_event(ev["event_id"], "limit_up_locked", f"一字涨停封死（涨停价 {limit_up:.2f}）", code)
                 continue
 
@@ -1964,7 +2112,7 @@ def _settle_account_day(
                 elif l_p <= limit_p:
                     fill_price = float(limit_p)
                 else:
-                    if _is_weekly_track(ev_track_map.get(ev["batch_id"]) or account["track"]):
+                    if _is_weekly_track(ev_track_map.get(ev["batch_id"]) or acct_track):
                         _mark_event(ev["event_id"], "pending", f"{trade_date} 最低价 {l_p:.2f} 未触及限价 {limit_p:.2f}，待续挂", code)
                     else:
                         _mark_event(ev["event_id"], "unfilled_price_not_reached", f"最低价 {l_p:.2f} 未触及限价 {limit_p:.2f}", code)
@@ -1981,6 +2129,27 @@ def _settle_account_day(
                 if desired_shares < min_lot:
                     _mark_event(ev["event_id"], "rejected_below_min_lot", f"委托股数 {req_sh} 低于最小买入单位 {min_lot}", code)
                     continue
+                min_gross = round(fill_price * min_lot, 2)
+                _, _, _, min_fee = _calc_buy_fees(min_gross, fee_rules)
+                if min_gross + min_fee > cash + 1e-9:
+                    _mark_event(ev["event_id"], "rejected_insufficient_cash", f"可用现金 ¥{cash:.2f} 不足以买入最小单位 {min_lot} 股", code)
+                    continue
+                max_target_val = pre_open_equity * (max_weight_pct / 100.0)
+                cur_val_at_fill = cur_shares * fill_price
+                max_add_shares = _round_down_buy_lot(
+                    int(max(0.0, max_target_val - cur_val_at_fill) // fill_price),
+                    min_lot,
+                    step,
+                )
+                if max_add_shares < min_lot:
+                    _mark_event(
+                        ev["event_id"],
+                        "rejected_weight_cap",
+                        f"按成交价 {fill_price:.2f} 计算已达单股上限 {max_weight_pct:.1f}%",
+                        code,
+                    )
+                    continue
+                desired_shares = min(desired_shares, max_add_shares)
             else:
                 if tw is None or float(tw) <= 0.0:
                     _mark_event(
@@ -2090,7 +2259,7 @@ def _settle_account_day(
             )
             trades_done += 1
 
-        # 标记当日已执行批次为 settled（周频轨道 B_weekly / C_etf_weekly 若仍有 pending 续挂事件则保留待续撮合）
+        # 标记当日已执行批次为 settled（周频轨道 B_weekly / C_etf_weekly 若仍有 pending 续挂事件且未满 5 日则保留待续撮合）
         for b_id in active_batch_ids:
             if _is_weekly_track(ev_track_map.get(b_id)):
                 rem = conn.execute(
@@ -2098,6 +2267,13 @@ def _settle_account_day(
                     (b_id,),
                 ).fetchone()[0]
                 if rem > 0:
+                    if batch_age_map.get(b_id, 0) >= 5:
+                        _finalize_weekly_batch(
+                            b_id,
+                            batch_msg=f"第 5 个交易日收盘，于 {trade_date} 正常到期",
+                            hold_reason="每周持有止损观察窗口已结束，未触发止损",
+                            other_reason="每周 5 个交易日窗口到期未成交",
+                        )
                     continue
             conn.execute(
                 "UPDATE paper_order_batch SET status='settled', settled_date=?, message=? WHERE batch_id=?",
@@ -2111,13 +2287,34 @@ def _settle_account_day(
         )
         market_value = 0.0
         unrealized = 0.0
+        stale_marks: list[tuple[str, str]] = []
         for c, pos in positions.items():
             sh = int(pos["shares"])
             if sh <= 0:
                 continue
-            mark_px = closes_by_code.get(c, {}).get(trade_date)
-            if mark_px is None or mark_px <= 0:
-                mark_px = float(pos["avg_cost"])
+            c_series = closes_by_code.get(c, {})
+            raw_bar = quotes.get((c, trade_date))
+            raw_close = float(raw_bar["close"]) if (raw_bar is not None and raw_bar.get("close") is not None) else None
+            if raw_close is not None and raw_close > 0:
+                mark_px = raw_close
+            else:
+                prior_q_dates = [
+                    d for d in trading_dates
+                    if d < trade_date and (c, d) in quotes and quotes[(c, d)].get("close") is not None and float(quotes[(c, d)]["close"]) > 0
+                ]
+                if prior_q_dates:
+                    last_d = prior_q_dates[-1]
+                    mark_px = float(quotes[(c, last_d)]["close"])
+                    stale_marks.append((c, last_d))
+                else:
+                    prior_dates = [d for d, px in c_series.items() if d < trade_date and px is not None and px > 0]
+                    if prior_dates:
+                        last_d = max(prior_dates)
+                        mark_px = float(c_series[last_d])
+                        stale_marks.append((c, last_d))
+                    else:
+                        mark_px = float(pos["avg_cost"])
+                        stale_marks.append((c, "avg_cost"))
             mv = sh * mark_px
             market_value += mv
             unrealized += (mark_px - float(pos["avg_cost"])) * sh
@@ -2176,6 +2373,7 @@ def _settle_account_day(
         "expired_batches": expired_batches,
         "total_equity": total_equity,
         "nav": round(nav, 6),
+        "stale_marks": stale_marks,
     }
 
 
@@ -2326,9 +2524,17 @@ def run_paper_trading(
                 account_summaries[aid] = {"anchored_at": anchor, "settled_days": 0, "trades": 0, "inbox": {}}
                 continue
 
-            inbox_stats = _ingest_account_inbox(ledger_conn, acc, inbox_dirs, acct_pool_codes)
+            cloud_receipts = _load_cloud_receipts([d.parent for d in inbox_dirs])
+            inbox_stats = _ingest_account_inbox(
+                ledger_conn,
+                acc,
+                inbox_dirs,
+                acct_pool_codes,
+                cloud_receipts=cloud_receipts,
+            )
             acct_db_row = ledger_conn.execute(
-                "SELECT max_single_weight_pct, watchlist_meta_json FROM paper_account WHERE account_id=?", (aid,)
+                "SELECT max_single_weight_pct, watchlist_json, watchlist_meta_json FROM paper_account WHERE account_id=?",
+                (aid,),
             ).fetchone()
             default_acct_w = (
                 float(acc["max_single_weight_pct"])
@@ -2340,6 +2546,14 @@ def run_paper_trading(
                 if (acct_db_row and acct_db_row["max_single_weight_pct"] is not None)
                 else default_acct_w
             )
+            acct_enabled_codes: set[str] | None = None
+            if (not is_etf_acct) and acct_db_row and acct_db_row["watchlist_json"]:
+                try:
+                    raw_wl = json.loads(acct_db_row["watchlist_json"])
+                    if isinstance(raw_wl, list) and len(raw_wl) > 0:
+                        acct_enabled_codes = {_normalize_code(str(c)) for c in raw_wl if c}
+                except ValueError:
+                    pass
             ap_info = (pool_meta.get("account_profiles") or {}).get(aid) or {}
             acct_paused: set[str] = {_normalize_code(str(c)) for c in (ap_info.get("paused_codes") or [])}
             acct_sell_only: set[str] = {_normalize_code(str(c)) for c in (ap_info.get("sell_only_codes") or [])}
@@ -2362,12 +2576,21 @@ def run_paper_trading(
             last_settled = _get_last_settled_date(ledger_conn, aid)
             settled_days = 0
             total_trades = 0
+            waiting_for_sync: list[str] = []
+            stale_marks_all: list[dict[str, str]] = []
+            missing_sync = inbox_stats.get("missing_synced_asofs") or []
             if last_settled is not None:
                 unsettled = [d for d in acct_market["trading_dates"] if last_settled < d <= target_date]
                 td_pos = {d: i for i, d in enumerate(acct_market["trading_dates"])}
                 for d in unsettled:
                     idx = td_pos[d]
                     prev_td = acct_market["trading_dates"][idx - 1] if idx > 0 else None
+                    if missing_sync:
+                        if (not _is_weekly_track(acc["track"]) and prev_td in missing_sync) or (
+                            _is_weekly_track(acc["track"]) and any(m < d for m in missing_sync)
+                        ):
+                            waiting_for_sync = list(missing_sync)
+                            break
                     day_res = _settle_account_day(
                         ledger_conn,
                         acc,
@@ -2380,6 +2603,7 @@ def run_paper_trading(
                         holding_only_codes=acct_holding_only,
                         paused_codes=acct_paused,
                         sell_only_codes=acct_sell_only,
+                        enabled_codes=acct_enabled_codes,
                         account_max_weight_pct=acct_max_w,
                         is_etf=is_etf_acct,
                         etf_meta_by_code=acct_etf_meta,
@@ -2387,15 +2611,22 @@ def run_paper_trading(
                     )
                     settled_days += 1
                     total_trades += day_res["trades"]
+                    for sc, sref in day_res.get("stale_marks") or []:
+                        stale_marks_all.append({"trade_date": d, "code": sc, "ref_date": sref})
                     if d not in all_settled_dates:
                         all_settled_dates.append(d)
 
-            account_summaries[aid] = {
+            summary_item: dict[str, Any] = {
                 "anchored_at": anchor,
                 "settled_days": settled_days,
                 "trades": total_trades,
                 "inbox": inbox_stats,
             }
+            if waiting_for_sync:
+                summary_item["waiting_for_sync"] = waiting_for_sync
+            if stale_marks_all:
+                summary_item["stale_marks"] = stale_marks_all
+            account_summaries[aid] = summary_item
 
         _update_benchmarks(
             ledger_conn,
@@ -2476,6 +2707,10 @@ def submit_order_file(
     if parsed.get("account_id") and parsed["account_id"] != account_id:
         raise PaperError(
             f"指令文件声明的 account_id={parsed['account_id']!r} 与目标账户 {account_id!r} 不一致"
+        )
+    if parsed.get("track") and parsed["track"] != acct_map[account_id]["track"]:
+        raise PaperError(
+            f"指令文件声明的 track={parsed['track']!r} 与目标账户轨道 {acct_map[account_id]['track']!r} 不一致"
         )
     sha = hashlib.sha256(raw_bytes).hexdigest()
     date_tag = parsed["as_of"].replace("-", "")

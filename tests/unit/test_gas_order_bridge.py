@@ -82,50 +82,112 @@ assert.equal(bridge.parseAccountFromSubject('普通邮件'), null);
 assert.equal(bridge.extractEmailAddress('Partner Name <Partner@Example.COM>'), 'partner@example.com');
 assert.equal(bridge.extractEmailAddress('xukai@example.com'), 'xukai@example.com');
 
-// 5. resolveTargetAccountId priority & strict mismatch guard
+// 5. resolveTargetAccountId strict authorization & conflict guard (P0-03)
 const cfg = Object.assign({{}}, bridge.CONFIG, {{
+  ADMIN_EMAILS: ['admin@example.com'],
+  ALLOWED_SENDERS: {{
+    'admin@example.com': ['*'],
+    'partner@example.com': ['liuhongjing_daily'],
+  }},
   SENDER_TO_ACCOUNT: {{ 'partner@example.com': 'liuhongjing_daily' }},
 }});
-assert.equal(
-  bridge.resolveTargetAccountId({{ account_id: 'deyong_weekly' }}, {{ subjectAccountId: 'deyong_daily', senderEmail: 'partner@example.com' }}, cfg),
-  'deyong_weekly'
+// Conflicting explicit declarations MUST throw
+assert.throws(() =>
+  bridge.resolveTargetAccountId({{ account_id: 'deyong_weekly' }}, {{ subjectAccountId: 'deyong_daily', senderEmail: 'admin@example.com' }}, cfg)
 );
-assert.equal(
-  bridge.resolveTargetAccountId({{}}, {{ folderAccountId: 'deyong_etf_weekly', senderEmail: 'partner@example.com' }}, cfg),
-  'deyong_etf_weekly'
+assert.throws(() =>
+  bridge.resolveTargetAccountId({{ account_id: 'deyong_weekly' }}, {{ folderAccountId: 'deyong_daily' }}, cfg)
 );
-assert.equal(
-  bridge.resolveTargetAccountId({{}}, {{ filenameAccountId: 'xukai_daily', senderEmail: 'partner@example.com' }}, cfg),
-  'xukai_daily'
+// Unauthorized sender or cross-account partner access MUST throw
+assert.throws(() =>
+  bridge.resolveTargetAccountId({{}}, {{ senderEmail: 'unknown@example.com' }}, cfg)
 );
-assert.equal(
-  bridge.resolveTargetAccountId({{}}, {{ subjectAccountId: 'xukai_daily', senderEmail: 'partner@example.com' }}, cfg),
-  'xukai_daily'
+assert.throws(() =>
+  bridge.resolveTargetAccountId({{ account_id: 'deyong_daily' }}, {{ senderEmail: 'partner@example.com' }}, cfg)
 );
+assert.throws(() =>
+  bridge.resolveTargetAccountId({{}}, {{ folderAccountId: 'deyong_etf_weekly', senderEmail: 'partner@example.com' }}, cfg)
+);
+assert.throws(() =>
+  bridge.resolveTargetAccountId({{}}, {{ filenameAccountId: 'xukai_daily', senderEmail: 'partner@example.com' }}, cfg)
+);
+assert.throws(() =>
+  bridge.resolveTargetAccountId({{}}, {{ subjectAccountId: 'xukai_daily', senderEmail: 'partner@example.com' }}, cfg)
+);
+// Authorized partner targeting own account succeeds (explicit or inferred)
 assert.equal(
   bridge.resolveTargetAccountId({{}}, {{ senderEmail: 'partner@example.com' }}, cfg),
   'liuhongjing_daily'
 );
 assert.equal(
-  bridge.resolveTargetAccountId({{}}, {{ senderEmail: 'unknown@example.com' }}, cfg),
-  null
+  bridge.resolveTargetAccountId({{ account_id: 'liuhongjing_daily' }}, {{ subjectAccountId: 'liuhongjing_daily', senderEmail: 'partner@example.com' }}, cfg),
+  'liuhongjing_daily'
 );
-assert.throws(() => bridge.resolveTargetAccountId({{ account_id: 'deyong_weekly' }}, {{ folderAccountId: 'deyong_daily' }}, cfg));
+// Admin can operate any configured account
+assert.equal(
+  bridge.resolveTargetAccountId({{ account_id: 'deyong_weekly' }}, {{ senderEmail: 'admin@example.com' }}, cfg),
+  'deyong_weekly'
+);
+assert.equal(
+  bridge.resolveTargetAccountId({{}}, {{ filenameAccountId: 'xukai_daily', senderEmail: 'admin@example.com' }}, cfg),
+  'xukai_daily'
+);
+assert.deepEqual(bridge.getAllowedAccountsForSender('partner@example.com', cfg), ['liuhongjing_daily']);
+assert.deepEqual(bridge.getAllowedAccountsForSender('unknown@example.com', cfg), []);
+
+// 5b. validateOrderPayload rejects bad prices, inverted ranges, weight > 100, and track mismatch
+assert.throws(() => bridge.validateOrderPayload({{
+  as_of: '2026-12-25',
+  decisions: [{{ code: '601225', action: '买入建仓', trigger_price_low: -1, target_weight_pct: 10 }}],
+}}, bridge.CONFIG.ACCOUNTS));
+assert.throws(() => bridge.validateOrderPayload({{
+  as_of: '2026-12-25',
+  decisions: [{{ code: '601225', action: '买入建仓', trigger_price_low: 12, trigger_price_high: 10, target_weight_pct: 10 }}],
+}}, bridge.CONFIG.ACCOUNTS));
+assert.throws(() => bridge.validateOrderPayload({{
+  as_of: '2026-12-25',
+  decisions: [{{ code: '601225', action: '买入建仓', target_weight_pct: 120 }}],
+}}, bridge.CONFIG.ACCOUNTS));
+assert.throws(() => bridge.validateOrderPayload({{
+  account_id: 'deyong_daily',
+  track: 'B_weekly',
+  as_of: '2026-12-25',
+  decisions: [],
+}}, bridge.CONFIG.ACCOUNTS, 'A_daily'));
 
 // 6. extractLatestBriefDate on real production header format
 assert.equal(bridge.extractLatestBriefDate('# 生产级盘后投研数据底稿 v3\\n- **数据交易日**：`2026-12-25`\\n'), '2026-12-25');
 assert.equal(bridge.extractLatestBriefDate('- **数据交易日**：2026-02-30'), null);
 assert.equal(bridge.extractLatestBriefDate('无日期标题'), null);
 
-// 7. hasExistingOrderForDate idempotency guard (filename match + JSON as_of match; skips TEMPLATE_*)
+// 7. hasExistingOrderForDate content-validated idempotency guard (broken placeholder MUST NOT block!)
 const existing = [
   {{ name: 'TEMPLATE_ORDER.json', content: JSON.stringify({{ as_of: '2026-12-25', decisions: [] }}) }},
-  {{ name: 'order_20261224.json', content: JSON.stringify({{ as_of: '2026-12-24', decisions: [] }}) }},
+  {{ name: 'order_20261225.json', content: 'BROKEN NOT JSON {{{{' }},
+  {{ name: 'order_20261224.json', content: JSON.stringify({{ account_id: 'deyong_daily', as_of: '2026-12-24', decisions: [] }}) }},
   {{ name: 'gemini_notes.md', content: '```json\\n{{"as_of":"2026-12-23","decisions":[]}}\\n```' }},
 ];
-assert.equal(bridge.hasExistingOrderForDate(existing, '2026-12-24'), true);
-assert.equal(bridge.hasExistingOrderForDate(existing, '2026-12-23'), true);
-assert.equal(bridge.hasExistingOrderForDate(existing, '2026-12-25'), false);
+assert.equal(bridge.hasExistingOrderForDate(existing, '2026-12-24', 'deyong_daily', cfg), true);
+assert.equal(bridge.hasExistingOrderForDate(existing, '2026-12-23', 'deyong_daily', cfg), true);
+assert.equal(bridge.hasExistingOrderForDate(existing, '2026-12-25', 'deyong_daily', cfg), false);
+assert.equal(bridge.hasExistingOrderForDate(existing, '2026-12-24', 'xukai_daily', cfg), false);
+
+// 8. Pre-market window, monotonic date, and cloud receipt upsert
+assert.equal(bridge.isPreMarketCheckWindow(8, 29, cfg), false);
+assert.equal(bridge.isPreMarketCheckWindow(8, 30, cfg), true);
+assert.equal(bridge.isPreMarketCheckWindow(9, 20, cfg), true);
+assert.equal(bridge.isPreMarketCheckWindow(9, 21, cfg), false);
+assert.equal(bridge.isLaterOrEqualDate('2026-12-26', '2026-12-26'), true);
+assert.equal(bridge.isLaterOrEqualDate('2026-12-28', '2026-12-26'), true);
+assert.equal(bridge.isLaterOrEqualDate('2026-12-19', '2026-12-26'), false);
+const u1 = bridge.upsertCloudReceipt(null, 'deyong_daily', {{ as_of: '2026-12-25', file_sha256: 'abc', received_at: '2026-12-25 21:15:00' }});
+assert.equal(u1.changed, true);
+const u2 = bridge.upsertCloudReceipt(u1.data, 'deyong_daily', {{ as_of: '2026-12-25', file_sha256: 'abc', received_at: '2026-12-25 22:00:00' }});
+assert.equal(u2.changed, false);
+assert.equal(u2.data.receipts['2026-12-25'].received_at, '2026-12-25 21:15:00');
+const u3 = bridge.upsertCloudReceipt(u1.data, 'deyong_daily', {{ as_of: '2026-12-26', file_sha256: 'def', received_at: '2026-12-26 21:15:00' }});
+assert.equal(u3.changed, true);
+assert.ok(u3.data.receipts['2026-12-26']);
 
 console.log('GAS_BRIDGE_TESTS_OK');
 """
@@ -178,8 +240,10 @@ assert.deepEqual(bridge.extractLessonsFromReview('没有第四节'), []);
 const fallbackMd = '### 四、经验沉淀\\n- 第一条观察\\n- 第二条观察\\n### 五、下周\\n- 跳过';
 assert.deepEqual(bridge.extractLessonsFromReview(fallbackMd), ['第一条观察', '第二条观察']);
 
-// 4. hasUpgradeProposal
+// 4. hasUpgradeProposal (negation-safe)
 assert.equal(bridge.hasUpgradeProposal('一切正常，【月度结论】维持当前版本不变（继续观察）', '[REVIEW][2026-12-26]'), false);
+assert.equal(bridge.hasUpgradeProposal('样本不足，本月暂不建议升级版本，维持现状', '[REVIEW][2026-12-26]'), false);
+assert.equal(bridge.hasUpgradeProposal('不建议升级版本', '[REVIEW][2026-12-26]'), false);
 assert.equal(bridge.hasUpgradeProposal('【月度提案：建议升级】 建议调整止损规则', '[REVIEW][2026-12-26]'), true);
 assert.equal(bridge.hasUpgradeProposal('正文无标记', '[REVIEW][2026-12-26][UPGRADE_PROPOSAL]'), true);
 assert.equal(bridge.hasUpgradeProposal('已重复3次，建议升级版本到 v1.2', ''), true);

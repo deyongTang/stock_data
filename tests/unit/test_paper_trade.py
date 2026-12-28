@@ -1474,6 +1474,268 @@ class TestPaperTrade(unittest.TestCase):
             finally:
                 conn.close()
 
+    def test_21_astra_p0_p1_remediation(self):
+        import hashlib
+        import os
+        from datetime import datetime, timedelta, timezone
+
+        sh_tz = timezone(timedelta(hours=8))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 6 trading days: Day0=12-21 .. Day5=12-28
+            dates = ["2026-12-21", "2026-12-22", "2026-12-23", "2026-12-24", "2026-12-25", "2026-12-28"]
+            bars = [
+                # 601225: Day1 (12-22) limit-down locked at 9.00 (prev_close=10.0), Day2 (12-23) opens 8.80 (< stop 9.50)
+                ("601225", "2026-12-21", 10.0, 10.0, 10.1, 9.9, 1e6, 0.0),
+                ("601225", "2026-12-22", 9.0, 9.0, 9.0, 9.0, 1e5, -1.0),
+                ("601225", "2026-12-23", 8.8, 8.7, 9.1, 8.6, 1e6, -0.3),
+                ("601225", "2026-12-24", 8.7, 8.8, 8.9, 8.6, 1e6, 0.1),
+                ("601225", "2026-12-25", 8.8, 8.9, 9.0, 8.7, 1e6, 0.1),
+                ("601225", "2026-12-28", 8.9, 9.0, 9.1, 8.8, 1e6, 0.1),
+                # 600580: steady 10.0, then missing bar on 12-28 (for P1-07 stale_marks fallback to 12.0 close on 12-25, NOT avg_cost 10.0)
+                ("600580", "2026-12-21", 10.0, 10.0, 10.1, 9.9, 1e6, 0.0),
+                ("600580", "2026-12-22", 10.0, 10.5, 10.6, 9.9, 1e6, 0.5),
+                ("600580", "2026-12-23", 10.5, 11.0, 11.2, 10.4, 1e6, 0.5),
+                ("600580", "2026-12-24", 11.0, 11.5, 11.6, 10.9, 1e6, 0.5),
+                ("600580", "2026-12-25", 11.5, 12.0, 12.1, 11.4, 1e6, 0.5),
+                # 600036: steady 20.0 (for P1-06 weight cap + watchlist whitelist + P2-03 Day 5 expiry)
+                ("600036", "2026-12-21", 20.0, 20.0, 20.2, 19.8, 1e6, 0.0),
+                ("600036", "2026-12-22", 20.0, 20.0, 20.2, 19.8, 1e6, 0.0),
+                ("600036", "2026-12-23", 20.0, 20.0, 20.2, 19.8, 1e6, 0.0),
+                ("600036", "2026-12-24", 20.0, 20.0, 20.2, 19.8, 1e6, 0.0),
+                ("600036", "2026-12-25", 20.0, 20.0, 20.2, 19.8, 1e6, 0.0),
+                ("600036", "2026-12-28", 20.0, 20.0, 20.2, 19.8, 1e6, 0.0),
+            ]
+            mdb = _create_market_db(
+                root / "m.db",
+                stocks=[("601225", "陕西煤业"), ("600580", "卧龙电驱"), ("600036", "招商银行")],
+                bars=bars,
+                index_bars=[("000300.SH", d, 4000.0) for d in dates],
+            )
+            cfg = _write_configs(
+                root / "cfg",
+                pool_codes=["601225", "600580", "600036"],
+                start_date="2026-12-21",
+                max_single_weight_pct=40.0,
+                accounts=[
+                    {"account_id": "a_ok", "display_name": "正常户", "owner": "d", "track": "A_daily", "initial_cash": 100000.0, "start_date": "2026-12-21", "enabled": True},
+                    {"account_id": "a_wait", "display_name": "待同步户", "owner": "d", "track": "A_daily", "initial_cash": 100000.0, "start_date": "2026-12-21", "enabled": True},
+                    {"account_id": "a_sha", "display_name": "摘要篡改户", "owner": "d", "track": "A_daily", "initial_cash": 100000.0, "start_date": "2026-12-21", "enabled": True},
+                    {"account_id": "a_wl", "display_name": "白名单户", "owner": "d", "track": "A_daily", "initial_cash": 100000.0, "start_date": "2026-12-21", "enabled": True},
+                    {"account_id": "b_hold", "display_name": "周持有跌停户", "owner": "d", "track": "B_weekly", "asset_type": "stock", "initial_cash": 100000.0, "start_date": "2026-12-21", "enabled": True},
+                    {"account_id": "b_sell", "display_name": "周止损跌停户", "owner": "d", "track": "B_weekly", "asset_type": "stock", "initial_cash": 100000.0, "start_date": "2026-12-21", "enabled": True},
+                    {"account_id": "b_exp", "display_name": "周五日到期户", "owner": "d", "track": "B_weekly", "asset_type": "stock", "initial_cash": 100000.0, "start_date": "2026-12-21", "enabled": True},
+                ],
+            )
+            # Enable order cutoff gate for P0-02 testing
+            raw_cfg = json.loads(cfg.read_text(encoding="utf-8"))
+            raw_cfg["risk_limits"]["enforce_order_cutoff"] = True
+            raw_cfg["risk_limits"]["order_cutoff_time"] = "09:25"
+            cfg.write_text(json.dumps(raw_cfg, ensure_ascii=False), encoding="utf-8")
+
+            ldb = root / "ledger.db"
+            out = root / "out"
+            gd = root / "gd"
+            gd.mkdir()
+
+            # P0-04: submit_order_file rejects track_mismatch
+            bad_track = root / "bad_track.json"
+            bad_track.write_text(json.dumps({"account_id": "a_ok", "track": "B_weekly", "as_of": "2026-12-21", "decisions": []}), encoding="utf-8")
+            with self.assertRaises(PaperError):
+                submit_order_file(config_path=cfg, account_id="a_ok", order_file=bad_track, out_dir=out)
+
+            # Anchor all accounts on 2026-12-21
+            run_paper_trading(config_path=cfg, market_db_path=mdb, ledger_db_path=ldb, out_dir=out, sync_dir=gd, as_of="2026-12-21", init_only=True)
+
+            # Seed positions & watchlist_json for a_wl
+            c_seed = sqlite3.connect(ldb)
+            c_seed.executemany(
+                "INSERT INTO paper_position VALUES (?, ?, ?, ?, ?, ?, '2026-12-18', '2026-12-21')",
+                [
+                    ("b_hold", "601225", "陕西煤业", 1000, 1000, 10.0),
+                    ("b_sell", "601225", "陕西煤业", 1000, 1000, 10.0),
+                    ("a_ok", "600580", "卧龙电驱", 1000, 1000, 10.0),
+                ],
+            )
+            c_seed.execute(
+                "UPDATE paper_account SET watchlist_json=? WHERE account_id='a_wl'",
+                (json.dumps(["600036"]),),
+            )
+            c_seed.commit()
+            c_seed.close()
+
+            late_ts = datetime(2026, 12, 22, 18, 0, 0, tzinfo=sh_tz).timestamp()
+
+            # 1) a_ok: valid cloud receipt (2026-12-21 21:15) overrides late local mtime (12-22 18:00),
+            #    and requested_shares=4000 (80k = 80%) clamped to 40% cap (2000 shares = 40k)!
+            ok_body = json.dumps({
+                "account_id": "a_ok", "track": "A_daily", "as_of": "2026-12-21",
+                "decisions": [{"code": "600036", "action": "买入建仓", "order_type": "market", "requested_shares": 4000}],
+            })
+            ok_path = _put_order(out, "a_ok", "20261221.json", ok_body)
+            os.utime(ok_path, (late_ts, late_ts))
+            ok_sha = hashlib.sha256(ok_body.encode("utf-8")).hexdigest()
+            (out / "accounts" / "a_ok" / "cloud_receipts.json").write_text(
+                json.dumps({"schema_version": 1, "account_id": "a_ok", "receipts": {
+                    "2026-12-21": {"as_of": "2026-12-21", "file_sha256": ok_sha, "received_at": "2026-12-21 21:15:00"},
+                }}),
+                encoding="utf-8",
+            )
+
+            # 2) a_wait: cloud_receipts.json lists 2026-12-21, but file has NOT synced locally -> waiting_for_sync (ONLY pauses a_wait!)
+            wait_dir = out / "accounts" / "a_wait"
+            wait_dir.mkdir(parents=True, exist_ok=True)
+            (wait_dir / "cloud_receipts.json").write_text(
+                json.dumps({"schema_version": 1, "account_id": "a_wait", "receipts": {
+                    "2026-12-21": {"as_of": "2026-12-21", "file_sha256": "deadbeef", "received_at": "2026-12-21 21:15:00"},
+                }}),
+                encoding="utf-8",
+            )
+
+            # 3) a_sha: SHA mismatch recorded as receipt_sha_mismatch + track_mismatch recorded in inbox errors
+            sha_body = json.dumps({"account_id": "a_sha", "track": "A_daily", "as_of": "2026-12-21", "decisions": []})
+            _put_order(out, "a_sha", "20261221.json", sha_body)
+            (out / "accounts" / "a_sha" / "cloud_receipts.json").write_text(
+                json.dumps({"schema_version": 1, "account_id": "a_sha", "receipts": {
+                    "2026-12-21": {"as_of": "2026-12-21", "file_sha256": "000000000000", "received_at": "2026-12-21 21:15:00"},
+                }}),
+                encoding="utf-8",
+            )
+            _put_order(out, "a_sha", "20261222.json", json.dumps({"account_id": "a_sha", "track": "B_weekly", "as_of": "2026-12-22", "decisions": []}))
+
+            # 4) a_wl: 601225 not in watchlist_json -> rejected_not_in_account_watchlist
+            wl_body = json.dumps({
+                "account_id": "a_wl", "track": "A_daily", "as_of": "2026-12-21",
+                "decisions": [{"code": "601225", "action": "买入建仓", "order_type": "market", "requested_shares": 100}],
+            })
+            wl_path = _put_order(out, "a_wl", "20261221.json", wl_body)
+            early_ts = datetime(2026, 12, 21, 21, 15, 0, tzinfo=sh_tz).timestamp()
+            os.utime(wl_path, (early_ts, early_ts))
+
+            # 5) b_hold: Day1 (12-22) limit-down locked; Day2 (12-23) opens 8.80 (< stop 9.50) -> MUST auto_stopped on Day2!
+            #    Also send an EMPTY new weekly batch on 12-22 (must NOT supersede b_hold's 12-21 stop-loss protection!)
+            bh1 = _put_order(out, "b_hold", "20261221.json", json.dumps({
+                "account_id": "b_hold", "track": "B_weekly", "as_of": "2026-12-21",
+                "decisions": [{"code": "601225", "action": "持有不动", "stop_loss_price": 9.50}],
+            }))
+            os.utime(bh1, (early_ts, early_ts))
+            bh_empty = _put_order(out, "b_hold", "20261222.json", json.dumps({
+                "account_id": "b_hold", "track": "B_weekly", "as_of": "2026-12-22",
+                "decisions": [],
+            }))
+            ts_22 = datetime(2026, 12, 22, 21, 15, 0, tzinfo=sh_tz).timestamp()
+            os.utime(bh_empty, (ts_22, ts_22))
+
+            # 6) b_sell: weekly 清仓止损 <= 9.50 kept pending on Day1 limit-down, fills on Day2 open at 8.80!
+            bs1 = _put_order(out, "b_sell", "20261221.json", json.dumps({
+                "account_id": "b_sell", "track": "B_weekly", "as_of": "2026-12-21",
+                "decisions": [{"code": "601225", "action": "清仓止损", "stop_loss_price": 9.50}],
+            }))
+            os.utime(bs1, (early_ts, early_ts))
+
+            # 7) b_exp: weekly limit buy <= 18.0 on 600036 (always 20.0) expires cleanly on Day 5 close (2026-12-28)!
+            be1 = _put_order(out, "b_exp", "20261221.json", json.dumps({
+                "account_id": "b_exp", "track": "B_weekly", "as_of": "2026-12-21",
+                "decisions": [{"code": "600036", "action": "买入建仓", "trigger_price_high": 18.0, "requested_shares": 100}],
+            }))
+            os.utime(be1, (early_ts, early_ts))
+
+            # Run through Day 5 (2026-12-28)
+            res = run_paper_trading(config_path=cfg, market_db_path=mdb, ledger_db_path=ldb, out_dir=out, sync_dir=gd, as_of="2026-12-28")
+
+            # P0-01: release_manifest.json written to both out_dir and gd/paper_trading
+            m_local = out / "release_manifest.json"
+            m_drive = gd / "paper_trading" / "release_manifest.json"
+            self.assertTrue(m_local.is_file())
+            self.assertTrue(m_drive.is_file())
+            manifest = json.loads(m_local.read_text(encoding="utf-8"))
+            self.assertEqual(manifest["trade_date"], "2026-12-28")
+            self.assertIn("release_id", manifest)
+            self.assertIn("prompts_sha256", manifest)
+            self.assertIn("a_ok", manifest["accounts"])
+
+            # P0-06: a_wait paused with waiting_for_sync, while a_ok settled all 5 days
+            self.assertEqual(res["accounts"]["a_wait"]["settled_days"], 0)
+            self.assertEqual(res["accounts"]["a_wait"]["waiting_for_sync"], ["2026-12-21"])
+            self.assertEqual(res["accounts"]["a_ok"]["settled_days"], 5)
+
+            # P1-07: a_ok stale_marks recorded for 600580 on 2026-12-28 referencing 2026-12-25 (close=12.0, NOT avg_cost=10.0)
+            stale = res["accounts"]["a_ok"].get("stale_marks") or []
+            self.assertTrue(any(s["trade_date"] == "2026-12-28" and s["code"] == "600580" and s["ref_date"] == "2026-12-25" for s in stale))
+
+            conn = _read_ledger(ldb)
+            try:
+                # P0-02 + P1-06: a_ok filled via cloud receipt override; pre_open_equity=110,000 -> 40% cap = 44,000 = 2200 shares
+                a_ok_tr = conn.execute("SELECT shares, price FROM paper_trade WHERE account_id='a_ok' AND code='600036'").fetchone()
+                self.assertIsNotNone(a_ok_tr)
+                self.assertEqual(a_ok_tr["shares"], 2200)
+
+                err_codes = {r["error_code"] for r in conn.execute("SELECT error_code FROM paper_inbox_error WHERE account_id='a_sha'").fetchall()}
+                self.assertIn("receipt_sha_mismatch", err_codes)
+                self.assertIn("track_mismatch", err_codes)
+
+                # P1-06: a_wl rejected_not_in_account_watchlist
+                wl_ev = conn.execute("SELECT status FROM paper_order_event WHERE account_id='a_wl' AND code='601225'").fetchone()
+                self.assertEqual(wl_ev["status"], "rejected_not_in_account_watchlist")
+
+                # P0-05 + P1-05: b_hold auto_stopped on Day2 (2026-12-23) at open 8.80 even after D1 limit-down + empty 12-22 batch
+                bh_ev = conn.execute("SELECT status, exec_date, fill_price FROM paper_order_event WHERE account_id='b_hold' AND code='601225'").fetchone()
+                self.assertEqual(bh_ev["status"], "auto_stopped")
+                self.assertEqual(bh_ev["exec_date"], "2026-12-23")
+                self.assertAlmostEqual(float(bh_ev["fill_price"]), 8.8, places=2)
+
+                # P0-05: b_sell kept pending on D1 limit-down and filled on D2 open 8.80
+                bs_ev = conn.execute("SELECT status, exec_date, fill_price FROM paper_order_event WHERE account_id='b_sell' AND code='601225'").fetchone()
+                self.assertEqual(bs_ev["status"], "filled")
+                self.assertEqual(bs_ev["exec_date"], "2026-12-23")
+                self.assertAlmostEqual(float(bs_ev["fill_price"]), 8.8, places=2)
+
+                # P2-03: b_exp expired on Day 5 close (2026-12-28)
+                be_batch = conn.execute("SELECT status, settled_date FROM paper_order_batch WHERE account_id='b_exp'").fetchone()
+                self.assertEqual(be_batch["status"], "expired")
+                self.assertEqual(be_batch["settled_date"], "2026-12-28")
+                be_ev = conn.execute("SELECT status FROM paper_order_event WHERE account_id='b_exp'").fetchone()
+                self.assertEqual(be_ev["status"], "expired")
+
+                # P1-07: a_ok market_value on 2026-12-28 uses 600580 close=12.0 (12,000) + 600036 close=20.0 (44,000) = 56,000
+                nav_28 = conn.execute("SELECT market_value FROM paper_daily_nav WHERE account_id='a_ok' AND trade_date='2026-12-28'").fetchone()
+                self.assertAlmostEqual(float(nav_28["market_value"]), 56000.0, places=2)
+            finally:
+                conn.close()
+
+            # P0-02: missing submitted_at MUST be rejected as rejected_after_cutoff under enforce_order_cutoff=True
+            from astock.paper.engine import _load_market_snapshot, _open_market_readonly, _settle_account_day, init_paper_db
+
+            ldb_miss = root / "miss_ledger.db"
+            mc = init_paper_db(ldb_miss)
+            try:
+                for aid, trk in (("miss_a", "A_daily"), ("miss_b", "B_weekly")):
+                    mc.execute(
+                        "INSERT INTO paper_account (account_id, display_name, owner, track, initial_cash, start_date, enabled, cash, created_at, updated_at) "
+                        "VALUES (?, ?, 'd', ?, 100000, '2026-12-21', 1, 100000, '2026-12-21', '2026-12-21')",
+                        (aid, aid, trk),
+                    )
+                    mc.execute(
+                        "INSERT INTO paper_order_batch (account_id, as_of, track, source_file, file_sha256, submitted_at, status, ingested_at) "
+                        "VALUES (?, '2026-12-21', ?, 'm.json', 'sha_m', '', 'pending', '2026-12-22')",
+                        (aid, trk),
+                    )
+                mc.commit()
+                mconn = _open_market_readonly(mdb)
+                try:
+                    msnap = _load_market_snapshot(mconn, ["601225"], ["000300.SH"])
+                finally:
+                    mconn.close()
+                rl = {"max_single_weight_pct": 40.0, "enforce_t_plus_1": True, "auto_stop_loss": True, "enforce_order_cutoff": True, "order_cutoff_time": "09:25"}
+                fr = {"commission_rate": 0.00025, "min_commission": 5.0, "sell_stamp_duty_rate": 0.0005, "transfer_fee_rate": 0.00001}
+                for aid, trk in (("miss_a", "A_daily"), ("miss_b", "B_weekly")):
+                    _settle_account_day(mc, {"account_id": aid, "track": trk}, "2026-12-22", "2026-12-21", dates, msnap, fr, rl)
+                    st = mc.execute("SELECT status FROM paper_order_batch WHERE account_id=?", (aid,)).fetchone()[0]
+                    self.assertEqual(st, "rejected_after_cutoff")
+            finally:
+                mc.close()
+
 
 if __name__ == "__main__":
     unittest.main()

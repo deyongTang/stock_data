@@ -37,9 +37,9 @@ flowchart LR
     subgraph Delivery["4. 零服务器分发与强模型闭环"]
         DRV["Google Drive 冷热分离目录 + 邮件 + 异常告警"]
         XLS["各账户 5-Sheet 实时公式 Excel + leaderboard.xlsx"]
-        LLM["Gemini / ChatGPT 定时任务 (20:00 日/周单 & 周六 08:00 复盘)"]
-        GAS["Google Apps Script 免费云端桥接器 (20:00 / 21:30 / 08:50)"]
-        INBOX["orders_inbox/order_YYYYMMDD.json"]
+        LLM["Gemini / ChatGPT 定时任务 (21:00 日/周单 & 周六 08:00 复盘)"]
+        GAS["Google Apps Script 免费云端桥接器 (21:15 / 22:00 / 08:50)"]
+        INBOX["orders_inbox/order_YYYYMMDD.json + cloud_receipts.json"]
         REV_ARCH["reviews/redteam_YYYYMMDD.md + lessons_ledger.md"]
     end
 
@@ -55,9 +55,9 @@ flowchart LR
     STK --> DRV
     ETF --> DRV
     REV --> DRV
-    DRV -->|"直读最新底稿与 prompts/SKILL*.md"| LLM
-    LLM -->|"JSON / Google Doc / Gmail"| GAS
-    GAS -->|"通道A/B/C"| INBOX
+    DRV -->|"直读最新底稿/release_manifest与 prompts/SKILL*.md"| LLM
+    LLM -->|"JSON / MD / Google Doc / Gmail"| GAS
+    GAS -->|"通道A/B/C: 授权+互斥+写收据"| INBOX
     GAS -->|"通道D: 复盘归档 + 月度提案邮件"| REV_ARCH
 ```
 
@@ -73,9 +73,9 @@ flowchart LR
 | :--- | :--- | :---: | :---: | :--- | :--- |
 | `fuyao_prod_sync.py` | `var/fuyao_prod.db` | 是（`--validate-only` 离线） | 是（`--validate-only` 只写审计） | `reports/prod/`（`--codes` 隔离至 `reports/adhoc/`） | **【个股生产主入口】** 扶摇+富途双源同步、单股停牌隔离、强门禁校验与 v3 底稿原子发布 |
 | `etf_prod_sync.py` | `var/fuyao_etf.db` | 是（`--validate-only` 离线） | 是（`--validate-only` 只写审计） | `reports/etf/` + 云盘 `etf_allocation_report_latest.md` | **【C 线 ETF 主入口】** 8 只跨资产 ETF 行情/净值/折溢价/指标/重仓/分红同步与配置底稿发布 |
-| `paper_trade.py` | `var/paper_ledger.db`（只读行情库） | 否（`--verify-online` 验新股时联网） | 是 | `reports/paper/` + 云盘 `paper_trading/` + `var/backups/paper/` | **【多账户撮合账本】** 同步 Excel 自选、防串户与 `09:25` 截单审计、次日 OHLC 撮合、周频续挂与止损守护、除权除息、导出 5-Sheet 公式 Excel 与 SQLite 热备 |
-| `paper_review.py` | 只读三库 | 否 | **否（严格只读）** | `reports/paper/reviews/` + 云盘 `paper_trading/reviews/` | **【客观复盘引擎】** 输出周度三线收益/超额/卡玛/换手、T+5 事后检验与 `(model, prompt_version)` 归因切片 |
-| `deploy/gas/bridge_orders_to_inbox.gs` | Google Drive / Gmail | 是（Google 云端） | 仅写订单/复盘归档 | `orders_inbox/order_YYYYMMDD.json` + `reviews/redteam_*.md` + 台账 | **【免费云端桥接器】** 零 API Token 将 Google Doc / Gmail 订单转纯 JSON 锁定盘前时间；周六复盘归档与经验台账沉淀；工作日 `08:50` 缺单告警 |
+| `paper_trade.py` | `var/paper_ledger.db`（只读行情库） | 否（`--verify-online` 验新股时联网） | 是 | `reports/paper/` + 云盘 `paper_trading/`（含 `release_manifest.json`）+ `var/backups/paper/` | **【多账户撮合账本】** 同步 Excel 自选、云端收据验签（缺失暂停单户 `waiting_for_sync`）、防串户/防跨赛道与 `09:25` 截单审计、次日 OHLC 撮合、周频续挂与止损守护、除权除息、导出 5-Sheet 公式 Excel 与 SQLite 热备 |
+| `paper_review.py` | 只读三库 | 否 | **否（严格只读）** | `reports/paper/reviews/` + 云盘 `paper_trading/reviews/` | **【客观复盘引擎】** 无前视偏差截断、输出周度三线收益/超额/卡玛/换手、T+5 事后检验（含未满 T+5 保护与持有/观望区分）及 `(model, prompt_version)` 归因切片 |
+| `deploy/gas/bridge_orders_to_inbox.gs` | Google Drive / Gmail | 是（Google 云端） | 仅写订单/收据/复盘归档 | `orders_inbox/order_YYYYMMDD.json` + `cloud_receipts.json` + `reviews/redteam_*.md` + 台账 | **【免费云端桥接器】** `LockService` 互斥 + `ALLOWED_SENDERS` 授权 + 消息 ID 去重，零 API Token 将 Google Doc / Gmail 订单转纯 JSON 并锁定云端收据；通道 D 扫描原生 `.md`/Doc/Gmail 复盘归档与单调更新 `redteam_latest.md`；工作日 `08:30–09:20` 缺单与底稿超期告警 |
 | `deliver_prod_report.py` | 无 | 发信时联网 | 否 | Google Drive 冷热分离目录 / 邮件 | **【投递与运维守护】** 云盘同步（根目录只留最新底稿，历史入 `archive/YYYY-MM/`）、邮件订阅、故障告警与密钥过期巡检 |
 | `watchlist.py` | 只读 `var/paper_ledger.db` | `--verify` 时联网 | 否 | 终端 / `var/active_watch_pool.json` | 合并核心监控池与各账户 Excel 个人自选股，生成当日有效全量监控池 |
 | `fetch_futu.py` / `fetch_fuyao.py` | 无 / 独立测试库 | 是 | 否（调试用） | 终端标准输出 | 扶摇与富途 API 鉴权检查（`--check`）及接口只读探测（`--probe`） |
@@ -90,9 +90,9 @@ flowchart LR
 
 | 类别 | 账户 / 基准 ID | 赛道与节奏 | 标的与交易规则 |
 | :--- | :--- | :--- | :--- |
-| **A 线（个股日频）** | `deyong_daily` / `liuhongjing_daily` / `xukai_daily` | 每日 `20:00` 决策，次日盘前 `09:25` 截单 | A 股 T+1、10%/20% 涨跌停、单股上限 40%、佣金万2.5（最低¥5）+ 卖出印花税万5 + 过户费万0.1 |
-| **B 线（个股周频）** | `deyong_weekly` | 每周五 `20:00` 复盘，未来 1–4 周配置，5 日窗口续挂与持有止损守护 | 同 A 股税费与 T+1 规则，考察低换手趋势持仓 vs 日频波段（短周新批次自动替代旧批次） |
-| **C 线（ETF 周频）** | `deyong_etf_weekly` | 每周五 `20:00` 复盘，大类资产轮动，5 日窗口续挂与持有止损守护 | 8 只跨资产 ETF（沪深300/红利低波/科创50/半导体/恒生科技/纳指/黄金/30年国债），免印花税与过户费、按品种区分 T+0/T+1、单标上限 50%、强拦高溢价 QDII |
+| **A 线（个股日频）** | `deyong_daily` / `liuhongjing_daily` / `xukai_daily` | 每日 `21:00` 决策，次日盘前 `09:25` 截单 | A 股 T+1、10%/20% 涨跌停、单股上限 40%、佣金万2.5（最低¥5）+ 卖出印花税万5 + 过户费万0.1 |
+| **B 线（个股周频）** | `deyong_weekly` | 每周五 `21:00` 复盘，未来 1–4 周配置，5 日窗口续挂与持有止损守护 | 同 A 股税费与 T+1 规则，考察低换手趋势持仓 vs 日频波段（非空新周批次替代旧批次） |
+| **C 线（ETF 周频）** | `deyong_etf_weekly` | 每周五 `21:00` 复盘，大类资产轮动，5 日窗口续挂与持有止损守护 | 8 只跨资产 ETF（沪深300/红利低波/科创50/半导体/恒生科技/纳指/黄金/30年国债），免印花税与过户费、按品种区分 T+0/T+1、单标上限 50%、强拦高溢价 QDII |
 | **静态对照组** | `benchmark_equal` / `benchmark_hs300` / `benchmark_etf_balanced` | 零操作静态持有 | 个股池等权持有 / 沪深 300 / 全天候静态 ETF（50% 沪深300 + 25% 黄金 + 25% 30年国债） |
 
 ---

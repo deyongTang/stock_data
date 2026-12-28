@@ -59,9 +59,9 @@ flowchart TD
     subgraph CloudLoop["4. 零服务器分发、GAS 桥接与强模型闭环"]
         DELIVER["deliver_prod_report.py (云盘归档 / 邮件 / 故障告警 / 密钥巡检)"]
         GDRIVE["Google Drive (最新底稿 + archive/ + paper_trading/ + prompts/)"]
-        LLM["Gemini / ChatGPT 定时任务 (20:00 日/周单 & 周六 08:00 复盘)"]
-        GAS["Google Apps Script 免费云端桥接器 (20:00 / 21:30 / 08:50)"]
-        INBOX["accounts/账户/orders_inbox/order_YYYYMMDD.json"]
+        LLM["Gemini / ChatGPT 定时任务 (21:00 日/周单 & 周六 08:00 复盘)"]
+        GAS["Google Apps Script 免费云端桥接器 (21:15 / 22:00 / 08:50)"]
+        INBOX["accounts/账户/orders_inbox/order_YYYYMMDD.json + cloud_receipts.json"]
         REV_ARCH["reviews/redteam_YYYYMMDD.md + redteam_lessons_ledger.md"]
         HUMAN["人工拍板升级 SKILL.md (仅月度提案触发时)"]
 
@@ -70,12 +70,12 @@ flowchart TD
         ENGINE --> GDRIVE
         REVIEW --> GDRIVE
         DELIVER --> GDRIVE
-        GDRIVE -->|"直读最新底稿与 prompts/SKILL*.md"| LLM
-        LLM -->|"纯JSON / Google Doc / Gmail"| GAS
-        GAS -->|"通道A/B/C: 幂等转纯JSON + 归档原Doc"| INBOX
-        GAS -->|"通道D: 复盘归档 + 台账沉淀"| REV_ARCH
+        GDRIVE -->|"直读最新底稿/release_manifest与 prompts/SKILL*.md"| LLM
+        LLM -->|"纯JSON(.json)/报告(.md)/Doc/Gmail"| GAS
+        GAS -->|"通道A/B/C: 授权+互斥+转纯JSON+写收据"| INBOX
+        GAS -->|"通道D: 原生md/Doc/Gmail复盘归档+单调latest"| REV_ARCH
         INBOX --> ENGINE
-        REV_ARCH -->|"月末提案邮件"| HUMAN
+        REV_ARCH -->|"月末提案邮件(月内去重)"| HUMAN
         HUMAN -->|"v1.1 -> v1.2 推GitHub+覆盖Drive"| GDRIVE
     end
 ```
@@ -90,32 +90,32 @@ flowchart TD
 
 | 周期 | 时间 | 执行主体 | 输入 | 核心动作 | 产物 / 状态转移 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **交易日** | **19:00** | Mac `launchd` (`run_fuyao_daily.zsh`) | 扶摇/富途 API、云盘 Excel、昨日 `orders_inbox/` | ① 合并自选池 ② 同步个股 v3 与 8 只 ETF 底稿 ③ 撮合昨日指令（校验 `09:25` 截单、防串户、周频续挂与持有止损）④ 除权除息结算 ⑤ 导出 5-Sheet Excel 与排行榜 ⑥ SQLite 在线热备 ⑦ 周五额外生成客观复盘底稿 ⑧ 冷热分离投递云盘 + 邮件 + 密钥巡检 | `stock_analysis_report_latest.md`、`etf_allocation_report_latest.md`、`portfolio_latest.md`、`<aid>.xlsx`、`leaderboard.xlsx`、`weekly_review_latest.md` |
-| **交易日** | **20:00** | Gemini「已安排」/ ChatGPT Tasks（`deyong_daily`） | `prompts/SKILL.md`、`stock_analysis_report_latest.md`、`accounts/deyong_daily/portfolio_latest.md` | 直读 Drive 最新规则与底稿（严禁读 `archive/`），输出操作单、核心矛盾分析及含 `account_id` 的唯一 ```` ```json ```` 块，投递至 Drive（纯 JSON / Google Doc `ORDER_*`）或 Gmail（`[ORDER][deyong_daily][YYYY-MM-DD]`） | 待桥接的原始订单（纯 JSON / Doc / Gmail） |
-| **每周五** | **20:00** | Gemini「已安排」（`deyong_weekly` / `deyong_etf_weekly`） | 对应 `SKILL.md` / `SKILL_ETF.md` + 最新底稿 + 账户持仓 | 产出未来 1–4 周配置指令（`B_weekly` / `C_etf_weekly`，含 QDII 溢价 `≥5%` 禁买核查与 5 日限价窗口），同上自动投递 | 周频原始订单 |
-| **每日** | **20:00 / 21:30 / 次日 08:50** | GAS 云端桥接器（`bridge_orders_to_inbox.gs`） | 各账户 `orders_inbox/`、根目录 `ORDER_*` / `REVIEW_*`、Gmail 未处理邮件 | 通道 A 保留纯文本不碰 `mtime`；通道 B1/B2 将 Google Doc 转纯 `order_YYYYMMDD.json` 并移入 `processed_gdocs/`（失败入 `failed_gdocs/`）；通道 C 解析 `[ORDER]`/JSON 邮件入箱并打标防重；通道 D 归档复盘与经验台账；**工作日 08:50** 巡检 `dailyRequired` 账户缺单并汇总邮件告警 | `orders_inbox/order_YYYYMMDD.json`（Drive 云端时间戳锁定在盘前） |
-| **次交易日** | **09:25** | 撮合引擎截单红线（审计门禁） | 订单文件 `mtime` (`submitted_at`) | 盘前 09:25 后提交的文件：A 线直接 `rejected_after_cutoff`；B/C 线自动顺延至再下一交易日 | 杜绝盘中/盘后偷看行情补单 |
-| **次交易日** | **19:00** | Mac `launchd` (`paper_trade.py`) | `order_YYYYMMDD.json` + 当日真实 OHLC | 校验 `account_id` 一致性 → 先卖/止损释放资金，再按目标权重/限价买入 → 精确计提佣金/印花税/过户费 → 写入不可篡改 `paper_trade` 与 `paper_daily_nav` | 成交交割与更新后的持仓/净值/Excel |
+| **交易日** | **19:00** | Mac `launchd` (`run_fuyao_daily.zsh`) | 扶摇/富途 API、云盘 Excel、昨日 `orders_inbox/` + `cloud_receipts.json` | ① 合并自选池 ② 同步个股 v3 与 8 只 ETF 底稿 ③ 撮合昨日指令（校验 `09:25` 截单、云端收据、`account_id`/`track`、周频续挂与持有止损；若缺已收据文件则仅暂停该户 `waiting_for_sync`）④ 除权除息结算 ⑤ 导出 5-Sheet Excel、排行榜与原子 `release_manifest.json` ⑥ SQLite 在线热备 ⑦ 周五额外生成无前视偏差的 T+5 客观复盘底稿 ⑧ 冷热分离投递云盘 + 邮件 + 密钥巡检 | `stock_analysis_report_latest.md`、`etf_allocation_report_latest.md`、`release_manifest.json`、`portfolio_latest.md`、`<aid>.xlsx`、`leaderboard.xlsx`、`weekly_review_latest.md` |
+| **交易日** | **21:00** | Gemini「已安排」/ ChatGPT Tasks（`deyong_daily`） | `prompts/SKILL.md`、`stock_analysis_report_latest.md`、`accounts/deyong_daily/portfolio_latest.md` | 直读 Drive 最新规则与底稿（严禁读 `archive/`，`21:00` 避开提前 1h 预热），输出操作单、核心矛盾分析及含 `account_id` 的唯一 ```` ```json ```` 块，投递至 Drive（纯 JSON 用 `.json`、完整报告用 `.md`、Google Doc `ORDER_*`）或 Gmail（`[ORDER][deyong_daily][YYYY-MM-DD]`） | 待桥接的原始订单（纯 JSON / MD / Doc / Gmail） |
+| **每周五** | **21:00** | Gemini「已安排」（`deyong_weekly` / `deyong_etf_weekly`） | 对应 `SKILL.md` / `SKILL_ETF.md` + 最新底稿 + 账户持仓 | 产出未来 1–4 周配置指令（`B_weekly` / `C_etf_weekly`，含 QDII 溢价 `≥5%` 禁买核查与 5 日限价窗口），同上自动投递 | 周频原始订单 |
+| **每日** | **21:15 / 22:00 / 次日 08:50** | GAS 云端桥接器（`bridge_orders_to_inbox.gs`） | 各账户 `orders_inbox/`、根目录 `ORDER_*` / `REVIEW_*`、Gmail 未处理邮件 | `LockService` 互斥 + `ALLOWED_SENDERS` / `ALLOWED_REVIEW_SENDERS` 授权 + `PropertiesService` 消息 ID 去重：通道 A 保留纯文本并补录缺失收据；通道 B1/B2 将 Google Doc 转纯 `order_YYYYMMDD.json` 写收据并移入 `processed_gdocs/`（失败入 `failed_gdocs/`）；通道 C 逐封解析全线程邮件入箱；通道 D 扫描原生 `redteam_*.md`/Doc/Gmail 归档复盘与经验台账（单调更新 `redteam_latest.md`）；**工作日 08:30–09:20** 巡检 `dailyRequired` 账户缺单与底稿超期并每日去重告警 | `orders_inbox/order_YYYYMMDD.json` + `cloud_receipts.json`（Drive 云端时间与 SHA-256 锁定在盘前） |
+| **次交易日** | **09:25** | 撮合引擎截单红线（审计门禁） | `cloud_receipts.json` `received_at` 或文件 `mtime` (`submitted_at`) | 缺失 `submitted_at` 或晚于盘前 `09:25`：A 线直接 `rejected_after_cutoff`；B/C 线自动顺延至再下一交易日 | 杜绝盘中/盘后偷看行情补单 |
+| **次交易日** | **19:00** | Mac `launchd` (`paper_trade.py`) | `order_YYYYMMDD.json` + `cloud_receipts.json` + 当日真实 OHLC | 校验收据 SHA-256、`account_id`/`track`、账户自选白名单与单股上限 → 先卖/止损释放资金（周频跌停/停牌前 4 日续挂、次日开板仍按 `as_of` `ref_close` 触发止损），再按目标权重/限价买入 → 精确计提佣金/印花税/过户费 → 写入不可篡改 `paper_trade` 与 `paper_daily_nav`（停牌/缺价按最近有效收盘价并记 `stale_marks`） | 成交交割与更新后的持仓/净值/Excel/`release_manifest.json` |
 | **每周六** | **08:00** | Gemini「已安排」（`weekly_review`） | `prompts/weekly_review_prompt.md`、`weekly_review_latest.md`、`leaderboard.md`、`redteam_lessons_ledger.md` | 输出七节红队诊断报告与 1–3 条标准格式经验沉淀条目；**月末最后一个周六**额外输出第六节月度版本升级评估（严禁自行修改 `SKILL.md`） | `REVIEW_YYYYMMDD` Doc 或 `[REVIEW][YYYY-MM-DD]` 邮件（升级提案追加 `[UPGRADE_PROPOSAL]`） |
-| **月末（人工门槛）** | **收到提案邮件后** | 投资者（你） | `[模拟盘月度升级提案]` 邮件（仅当过去 4 周同类问题 ≥3 次时发送） | 审阅证据后决定维持原版本或批准升版（如 `v1.1 → v1.2`）；批准后更新仓库 `prompts/SKILL*.md` 并同步 GitHub + Google Drive，**Gemini 定时任务因直读 Drive 无需改配置即刻无感生效** | 新版提示词基线 + 新 `(model, prompt_version)` 对照切片 |
+| **月末（人工门槛）** | **收到提案邮件后** | 投资者（你） | `[模拟盘月度升级提案]` 邮件（仅当过去 4 周同类问题 ≥3 次时发送，按 `YYYY-MM` 去重） | 审阅证据后决定维持原版本或批准升版（如 `v1.1 → v1.2`）；批准后更新仓库 `prompts/SKILL*.md` 并同步 GitHub + Google Drive，**Gemini 定时任务因直读 Drive 无需改配置即刻无感生效** | 新版提示词基线 + 新 `(model, prompt_version)` 对照切片 |
 
 ### 2.2 三速闭环流程图（日执行 · 周复盘 · 月进化）
 
 ```mermaid
 flowchart LR
     subgraph Daily["日频执行闭环 (0 人工干预)"]
-        D1["19:00 Mac同步双源底稿<br/>& 结算昨日成交"]
-        D2["20:00 AI直读Drive<br/>决策并投递"]
-        D3["20:00/21:30/08:50 GAS<br/>转纯JSON锁定盘前mtime"]
+        D1["19:00 Mac同步双源底稿<br/>& 结算昨日成交 & 发manifest"]
+        D2["21:00 AI直读Drive<br/>决策并投递"]
+        D3["21:15/22:00/08:50 GAS<br/>授权+转纯JSON+写云端收据"]
         D4["次日09:25 截单红线<br/>防未来函数"]
         D5["次日19:00 真实OHLC<br/>客观撮合记账"]
         D1 --> D2 --> D3 --> D4 --> D5 --> D1
     end
 
     subgraph Weekly["周频复盘与沉淀闭环 (0 人工干预)"]
-        W1["周五19:00 生成客观<br/>T+5归因底稿"]
+        W1["周五19:00 生成无前视<br/>T+5归因底稿"]
         W2["周六08:00 红队AI<br/>诊断并提炼经验"]
-        W3["GAS通道D 归档redteam_*.md<br/>幂等追加lessons_ledger.md"]
+        W3["GAS通道D 归档redteam_*.md<br/>单调latest+幂等追加ledger"]
         W1 --> W2 --> W3
     end
 

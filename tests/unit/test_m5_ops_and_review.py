@@ -337,6 +337,126 @@ class TestM5OpsAndReview(unittest.TestCase):
             self.assertEqual(rc.execute("SELECT account_id FROM paper_account").fetchone()[0], "a1")
             rc.close()
 
+    def test_05_review_point_in_time_and_immature_t5(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = _write_cfg(
+                root / "cfg",
+                pool_codes=["601225", "688825", "002050", "600580"],
+                enforce_cutoff=False,
+                accounts=[{"account_id": "acct", "display_name": "测试复盘", "owner": "d", "track": "A_daily", "asset_type": "stock", "initial_cash": 200000.0, "start_date": "2026-12-07", "enabled": True}],
+            )
+            dates = [
+                "2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11",
+                "2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17", "2026-12-18",
+            ]
+            bars = []
+            for d in dates:
+                if d <= "2026-12-09":
+                    bars.extend([
+                        ("601225", d, 10.0, 10.0, 10.2, 9.8, 1e6, 0.0),
+                        ("688825", d, 10.0, 10.0, 10.2, 9.8, 1e6, 0.0),
+                        ("002050", d, 10.0, 10.0, 10.2, 9.9, 1e6, 0.0),
+                        ("600580", d, 10.0, 10.0, 10.2, 9.8, 1e6, 0.0),
+                    ])
+                elif d <= "2026-12-11":
+                    # Still < T+5 from 12-09
+                    bars.extend([
+                        ("601225", d, 11.0, 11.0, 11.2, 10.8, 1e6, 0.0),
+                        ("688825", d, 9.0, 9.0, 9.2, 8.8, 1e6, 0.0),
+                        ("002050", d, 10.5, 10.5, 10.6, 10.4, 1e6, 0.0),
+                        ("600580", d, 9.0, 9.0, 9.2, 8.8, 1e6, 0.0),
+                    ])
+                else:
+                    # Future prices after 2026-12-11 (must NOT leak into 2026-12-11 review!)
+                    bars.extend([
+                        ("601225", d, 99.0, 99.0, 100.0, 98.0, 1e6, 0.0),
+                        ("688825", d, 1.0, 1.0, 1.1, 0.9, 1e6, 0.0),
+                        ("002050", d, 50.0, 50.0, 51.0, 49.0, 1e6, 0.0),
+                        ("600580", d, 2.0, 2.0, 2.1, 1.9, 1e6, 0.0),
+                    ])
+            mdb = _create_market_db(
+                root / "m.db",
+                [("601225", "陕西煤业"), ("688825", "长鑫科技"), ("002050", "三花智控"), ("600580", "卧龙电驱")],
+                bars,
+                [("000300.SH", d, 4000.0) for d in dates],
+            )
+            ldb = root / "ledger.db"
+            out = root / "out"
+            run_paper_trading(config_path=cfg, market_db_path=mdb, ledger_db_path=ldb, out_dir=out, as_of="2026-12-08", init_only=True)
+            c = sqlite3.connect(ldb)
+            c.execute("INSERT INTO paper_position VALUES ('acct', '601225', '陕西煤业', 500, 500, 10.0, '2026-12-07', '2026-12-08')")
+            c.commit()
+            c.close()
+
+            inbox = out / "accounts" / "acct" / "orders_inbox"
+            inbox.mkdir(parents=True, exist_ok=True)
+            (inbox / "20261208.json").write_text(
+                json.dumps({
+                    "as_of": "2026-12-08",
+                    "model": "gemini-2.5-pro",
+                    "prompt_version": "SKILL-v2",
+                    "decisions": [
+                        {"code": "601225", "action": "持有不动", "thesis": "继续持有"},
+                        {"code": "600580", "action": "观望不动", "thesis": "空仓观望"},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            # Also seed an expired weekly buy event + a future trade on 2026-12-15 that must NOT appear on 2026-12-11
+            (inbox / "20261214.json").write_text(
+                json.dumps({
+                    "as_of": "2026-12-14",
+                    "model": "future-model",
+                    "prompt_version": "FUTURE-v9",
+                    "decisions": [
+                        {"code": "688825", "action": "买入建仓", "requested_shares": 200, "thesis": "未来成交"},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            run_paper_trading(config_path=cfg, market_db_path=mdb, ledger_db_path=ldb, out_dir=out, as_of="2026-12-18")
+
+            c2 = sqlite3.connect(ldb)
+            c2.execute(
+                "INSERT INTO paper_order_batch (account_id, as_of, track, source_file, file_sha256, submitted_at, status, model, prompt_version, ingested_at, settled_date) "
+                "VALUES ('acct', '2026-12-07', 'B_weekly', 'w.json', 'sha_w', '2026-12-07 21:00:00', 'expired', 'gemini-2.5-pro', 'SKILL-v2', '2026-12-09', '2026-12-09')"
+            )
+            bid = c2.execute("SELECT last_insert_rowid()").fetchone()[0]
+            c2.execute(
+                "INSERT INTO paper_order_event (batch_id, account_id, as_of, exec_date, code, name, action, trigger_price_high, status, thesis, created_at) "
+                "VALUES (?, 'acct', '2026-12-07', '2026-12-09', '002050', '三花智控', '买入建仓', 9.5, 'expired', '周频过期踏空', '2026-12-09 19:00:00')",
+                (bid,),
+            )
+            c2.commit()
+            c2.close()
+
+            # 1) Historical cutoff on Friday 2026-12-11 (T+2 only, immature T+5!)
+            rev_early = generate_review_report(
+                config_path=cfg, ledger_db_path=ldb, market_db_path=mdb, out_dir=out,
+                as_of="2026-12-11", friday_only=True,
+            )
+            self.assertEqual(rev_early["status"], "ok")
+            md_early = Path(rev_early["local_path"]).read_text(encoding="utf-8")
+            self.assertIn("窗口超额(沪深300)", md_early)
+            self.assertIn("观察中（未满T+5）", md_early)
+            self.assertNotIn("FUTURE-v9", md_early)
+            self.assertNotIn("future-model", md_early)
+            self.assertNotIn("99.0", md_early)
+
+            # 2) Full Friday 2026-12-18 review: T+5 matured -> distinguish 持有不动 vs 观望不动 & include expired buy
+            rev_full = generate_review_report(
+                config_path=cfg, ledger_db_path=ldb, market_db_path=mdb, out_dir=out,
+                as_of="2026-12-18", friday_only=True,
+            )
+            self.assertEqual(rev_full["status"], "ok")
+            md_full = Path(rev_full["local_path"]).read_text(encoding="utf-8")
+            self.assertIn("持有盈利 ✅", md_full)
+            self.assertIn("不动躲跌 ✅", md_full)
+            self.assertIn("002050", md_full)
+            self.assertIn("挂价保守踏空 ⚠️", md_full)
+            self.assertIn("FUTURE-v9", md_full)
+
 
 if __name__ == "__main__":
     unittest.main()

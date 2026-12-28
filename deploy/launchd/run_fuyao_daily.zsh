@@ -121,6 +121,9 @@ if [[ "$rc" -eq 0 ]]; then
   /Users/deyong/miniconda3/bin/python3 -B deliver_prod_report.py --check-key-expiry
   key_rc=$?
   print -r -- "[$(date '+%Y-%m-%d %H:%M:%S')] check_key_expiry exit=$key_rc"
+  if [[ "$key_rc" -ne 0 ]]; then
+    fail_steps="${fail_steps}check_key_expiry(exit=$key_rc) "
+  fi
 
   if [[ "$deliver_rc" -ne 0 ]]; then
     rc="$deliver_rc"
@@ -132,6 +135,8 @@ if [[ "$rc" -eq 0 ]]; then
     rc="$review_rc"
   elif [[ "$etf_rc" -ne 0 ]]; then
     rc="$etf_rc"
+  elif [[ "$key_rc" -ne 0 ]]; then
+    rc="$key_rc"
   fi
 fi
 

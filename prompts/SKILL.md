@@ -79,8 +79,11 @@ description: 基于每日盘后 A 股双源权威数据底稿（stock_analysis_r
 
 ### 四、自动投递指令（零人工干预闭环，必做）
 完成上述三节输出后，**不要等用户复制粘贴**，请按当前工具权限立即完成以下任一投递动作（二选一，优先通道 1）：
-1. **通道 1（Google Drive 优先）**：将完整报告或文末纯 JSON 保存到 `stock_data_reports/paper_trading/accounts/<account_id>/orders_inbox/`，文件名 `order_YYYYMMDD.json`（`YYYYMMDD` 为底稿交易日 `as_of`）。
-   - 若当前工具只能创建 Google Doc 而无法写纯文本 `.json`，请将 Google Doc 命名为 **`ORDER_<account_id>_YYYYMMDD`** 并保存在 `orders_inbox/` 或 `stock_data_reports/` 根目录，正文保留上述唯一一个 ```` ```json ```` 代码块；云端 Google Apps Script 会自动转成纯 `.json` 并归档原件。
+1. **通道 1（Google Drive 优先）**：严格按内容格式选择后缀写入 `stock_data_reports/paper_trading/accounts/<account_id>/orders_inbox/`（`YYYYMMDD` 为底稿交易日 `as_of`）：
+   - 仅保存**纯 JSON 对象**（不含任何 Markdown 正文）时，文件名用 **`order_YYYYMMDD.json`**；
+   - 保存**完整 Markdown 报告**（含文末唯一 ```` ```json ```` 代码块）时，文件名**必须用 `order_YYYYMMDD.md`**（严禁把 Markdown 正文写进 `.json` 文件！）；
+   - 若存在 `paper_trading/release_manifest.json`，建议在 JSON 顶层可选回显 `"release_id"`，并核对底稿与 `portfolio_latest.md` 交易日一致；
+   - 若当前工具只能创建 Google Doc 而无法写纯文本文件，请将 Google Doc 命名为 **`ORDER_<account_id>_YYYYMMDD`** 并保存在 `orders_inbox/` 或 `stock_data_reports/` 根目录，正文保留上述唯一一个 ```` ```json ```` 代码块；云端 Google Apps Script 会自动转成纯 `.json` 并归档原件。
 2. **通道 2（Gmail 兜底）**：若当前运行环境无 Drive 写入权限，请通过 Gmail 插件向账户本人邮箱发送一封邮件：
    - 主题严格为：`[ORDER][<account_id>][YYYY-MM-DD]`
    - 正文包含完整报告与上述唯一一个 ```` ```json ```` 代码块，云端桥接器会自动路由入箱并打标防重。

@@ -16,7 +16,7 @@
 ### 方式 2：用 ChatGPT / 邮件收报告的伙伴（同样极简）
 1. **首次配置（仅一次）**：在 ChatGPT 里新建一个**独立定时任务**（不要挂在日常长聊天里，防止旧对话噪音堆积）或固定 Project，把下方提示词贴进去作为规则。
 2. **每天运行**：读取最新的 `stock_analysis_report_latest.md`（严禁读取 `archive/` 历史归档）与 `portfolio_latest.md`（已自带当前持仓的入场逻辑、止损参考与最近委托回执），输出今日投研报告与明日指令。
-3. **自动投递闭环（无需人工复制粘贴）**：AI 输出含 `account_id` 的标准 ```` ```json ```` 代码块后，可通过 **Google Drive** 写入 `orders_inbox/`（纯 `.json` 或命名 `ORDER_<account_id>_YYYYMMDD` 的 Google Doc），或通过 **Gmail** 发送主题为 `[ORDER][<account_id>][YYYY-MM-DD]` 的邮件至管理员/本人邮箱，云端 Google Apps Script 桥接器会自动校验落盘为 `order_YYYYMMDD.json`，供每晚 `19:00` Mac 撮合引擎客观核算。
+3. **自动投递闭环（无需人工复制粘贴）**：AI 输出含 `account_id` 的标准 ```` ```json ```` 代码块后，可通过 **Google Drive** 写入 `orders_inbox/`（纯 JSON 用 `.json`，完整 Markdown 报告用 `.md`，或命名 `ORDER_<account_id>_YYYYMMDD` 的 Google Doc），或通过 **Gmail** 发送主题为 `[ORDER][<account_id>][YYYY-MM-DD]` 的邮件至管理员邮箱，云端 Google Apps Script 桥接器会自动校验授权并落盘为 `order_YYYYMMDD.json` + 写入 `cloud_receipts.json`，供每晚 `19:00` Mac 撮合引擎客观核算。
 4. **日常维护自选股与查账**：直接在线编辑 Drive 里的 `<你的账户>.xlsx`（Sheet 1 `配置与自选`），支持下拉切换每只股票的 `启用` / `暂停` / `只卖不买` 状态，并实时在「我的钱包」查看公式统计的资金与盈亏。
 
 ---
@@ -87,5 +87,5 @@
 ```
 
 ### 四、自动投递指令（若已关联 Drive 或邮件工具）
-输出完毕后，优先保存至 `stock_data_reports/paper_trading/accounts/<account_id>/orders_inbox/order_YYYYMMDD.json`（若只能新建 Google Doc，命名 `ORDER_<account_id>_YYYYMMDD`）；否则发送邮件（主题 `[ORDER][<account_id>][YYYY-MM-DD]`，正文含上述 JSON 块）供云端 Google Apps Script 桥接器自动入箱。
+输出完毕后，优先写入 `stock_data_reports/paper_trading/accounts/<account_id>/orders_inbox/`：仅写**纯 JSON**（不含 Markdown 正文）用 `order_YYYYMMDD.json`，写**完整 Markdown 报告**（含文末唯一 ```` ```json ```` 代码块）**必须用 `order_YYYYMMDD.md`**；若只能新建 Google Doc，命名 `ORDER_<account_id>_YYYYMMDD`。若存在 `paper_trading/release_manifest.json`，建议在 JSON 顶层可选回显 `"release_id"`，并核对底稿与 `portfolio_latest.md` 交易日一致。否则发送邮件（主题 `[ORDER][<account_id>][YYYY-MM-DD]`，正文含上述 JSON 块）供云端 Google Apps Script 桥接器自动入箱。
 ```
