@@ -26,8 +26,8 @@ const CONFIG = {
     deyong_daily: { track: "A_daily", dailyRequired: true },
     deyong_weekly: { track: "B_weekly", dailyRequired: false },
     deyong_etf_weekly: { track: "C_etf_weekly", dailyRequired: false },
-    liuhongjing_daily: { track: "A_daily", dailyRequired: true },
-    xukai_daily: { track: "A_daily", dailyRequired: true },
+    liuhongjing_daily: { track: "A_daily", dailyRequired: false },
+    xukai_daily: { track: "A_daily", dailyRequired: false },
   },
   // 私有邮箱路由与白名单：公开仓库保持为空默认。
   // 可在私有 GAS 编辑器直接填写，或通过 ScriptProperties 的 BRIDGE_SENDER_CONFIG_JSON 注入；
